@@ -1,13 +1,11 @@
 import { vi } from 'vitest';
-import type { Mock } from 'vitest';
+import type { Connector } from '@/lib/connectors/types';
+import type { WiredSubject } from './playwrightSubject';
+import { fakePage, wireNewPage } from './playwrightWiredPage';
+import { sessionMocks } from './playwrightConnectorFixtures';
 import type { ListingInput } from '@/lib/connectors/types';
-import { enforcePacing } from '@/lib/connectors/pacing';
-import {
-  buildBookInput,
-  buildClothingInput,
-  makeFakePageWith,
-} from './playwrightListingBuilders';
-import { mockWithSession } from './playwrightConnectorFixtures';
+import { mockEnforcePacing } from './playwrightPacingMock';
+import { buildBookInput, jacketInput, makeFakePageWith } from './playwrightListingBuilders';
 
 // This suite mocks the shared Playwright session module
 // (playwrightSession.ts's withSession/validateSessionReadOnly) and the
@@ -26,31 +24,14 @@ import { mockWithSession } from './playwrightConnectorFixtures';
 // field/photo-upload assertions still exercise real behavior, while
 // withSession/validateSessionReadOnly (the only exports that touch
 // playwright/credentials) stay mocked.
-vi.mock('@/lib/connectors/pacing', () => ({
-  enforcePacing: vi.fn(),
-}));
-
-export const mockEnforcePacing = enforcePacing as unknown as Mock;
-
 export const CONNECTION_ID = 'depop-conn-1';
 
 export const ITEM_ID = 'depop-item-1';
 
 export const EXTERNAL_LISTING_ID = 'DEPOP-LISTING-1';
 
-export function buildListingInput(): ListingInput {
-  return buildClothingInput(CONNECTION_ID, ITEM_ID, { title: 'Test Jacket', priceCents: 4500, color: 'Blue' });
-}
+export const buildListingInput = (): ListingInput => jacketInput(CONNECTION_ID, ITEM_ID);
 
-// Fake Playwright `Page`. Originally only used by the suspension-
-// classification tests (invoking the captured SessionHooks#validateSession
-// hook directly), now also handed to createListing/updateListing/markSold/
-// delist's real action callback by mocking withSession to actually invoke
-// it -- see the "(real withSession callback invoked)" describe blocks below
-// -- so the real Playwright-interaction code inside those callbacks
-// (navigation, value-based fills, id extraction) executes under test instead
-// of being skipped as it was when withSession was mocked wholesale with no
-// callback invocation.
 export function makeFakePage(overrides: Parameters<typeof makeFakePageWith>[1] = {}) {
   return makeFakePageWith({ url: () => `https://www.depop.com/products/${EXTERNAL_LISTING_ID}/`, isVisible: true }, overrides);
 }
@@ -69,20 +50,23 @@ export const beforeEachDepopPlaywrightAction = () => {
   vi.resetAllMocks();
 };
 
-export let fakePage: ReturnType<typeof makeFakePage>;
-
-export const beforeEachCreateListingActionRealWithSession = () => {
-  fakePage = makeFakePage();
-  mockWithSession.mockImplementation((_tenantId: string, _connectionId: string, action: (page: unknown) => unknown) =>
-    action(fakePage),
-  );
+export const beforeEachRealWithSession = () => {
+  wireNewPage(makeFakePage);
 };
 
-export const beforeEachUpdateListingActionRealWithSession = () => {
-  fakePage = makeFakePage();
-  mockWithSession.mockImplementation((_tenantId: string, _connectionId: string, action: (page: unknown) => unknown) =>
-    action(fakePage),
-  );
-};
+export const wireFreshPage = () => wireNewPage(makeFakePage);
 
-export { mockRecordSuspensionSignal, mockValidateSessionReadOnly, mockWithSession } from './playwrightConnectorFixtures';
+export { mockWithSession } from './playwrightConnectorFixtures';
+
+export function depopSubject(connector: Connector): WiredSubject {
+  return {
+    platform: 'depop',
+    connector,
+    mocks: { ...sessionMocks, enforcePacing: mockEnforcePacing },
+    makeFakePage,
+    page: () => fakePage,
+    newTarget: () => ({ connectionId: CONNECTION_ID, listingId: EXTERNAL_LISTING_ID, input: buildListingInput() }),
+  };
+}
+
+export { fakePage } from './playwrightWiredPage';

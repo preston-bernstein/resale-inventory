@@ -1,82 +1,20 @@
+// Registers the shared mocks: must stay the first import.
+import { CONNECTION_ID, TENANT_ID } from './apiConnectorMocks';
 import { vi, beforeEach, afterEach } from 'vitest';
 import type { ListingInput } from '../types';
 import { recordSuspensionSignal } from '@/lib/connections';
 import { getFreshAccessToken } from '../apiCredential';
 import { apiFetch } from '../apiFetch';
-
-// recordSuspensionSignal is mocked at the '@/lib/connections' boundary --
-// same discipline as etsy.test.ts. ebay.ts (unlike etsy.ts) doesn't need
-// getDecryptedCredential -- there's no shop_id-equivalent lookup here, the
-// offerId returned by createListing carries everything subsequent calls
-// need (see ebay.ts's createListing doc comment).
-vi.mock('@/lib/connections', () => ({
-  recordSuspensionSignal: vi.fn(),
-}));
-
-// getFreshAccessToken's own freshness/caching/refresh logic is covered by
-// apiCredential.test.ts, and ebayExchangeFn's OAuth request-shaping is
-// covered by ebay.oauth.test.ts -- this file mocks getFreshAccessToken
-// directly so each test can hand back a known fake token (or simulate a
-// config error) without wiring up a real stored-credential/exchange round
-// trip.
-vi.mock('../apiCredential', () => ({
-  getFreshAccessToken: vi.fn(),
-}));
-
-vi.mock('../apiFetch', () => ({
-  apiFetch: vi.fn(),
-}));
-
-export const TENANT_ID = 'tenant-1';
-
-export const CONNECTION_ID = 'conn-1';
+import { respond } from './apiResponses';
+import { buildElectronicsInput as buildElectronics } from './playwrightListingBuilders';
 
 export const FAKE_SECRET_TOKEN = 'sekrit-ebay-access-token-xyz789';
 
-export function baseInput(overrides: Partial<ListingInput> = {}): ListingInput {
-  return {
-    itemId: 'item-1',
-    tenantId: TENANT_ID,
-    connectionId: CONNECTION_ID,
-    title: 'The Great Gatsby',
-    priceCents: 1999,
-    category: 'book',
-    details: {
-      isbn: '9780743273565',
-      author: 'F. Scott Fitzgerald',
-      publisher: 'Scribner',
-      condition: 'Good',
-    },
-    photos: [],
-    ...overrides,
-  };
-}
-
 export function buildElectronicsInput(): ListingInput {
-  return {
-    itemId: 'item-elec-1',
-    tenantId: TENANT_ID,
-    connectionId: CONNECTION_ID,
-    title: 'Test MacBook Pro',
-    priceCents: 150000,
-    category: 'electronics',
-    details: {
-      device_type: 'laptop',
-      brand: 'Apple',
-      model: 'MacBook Pro',
-      processor: 'M2',
-      ram_gb: 16,
-      storage_gb: 512,
-      screen_size_in: 14,
-      battery_health_pct: 92,
-      battery_cycle_count: 50,
-      condition: 'Excellent',
-    },
-    photos: [],
-  };
+  return { ...buildElectronics(CONNECTION_ID, 'item-elec-1'), tenantId: TENANT_ID };
 }
 
-export const originalEbayEnv = process.env.EBAY_ENV;
+const originalEbayEnv = process.env.EBAY_ENV;
 
 beforeEach(() => {
   vi.mocked(recordSuspensionSignal).mockReset();
@@ -95,12 +33,23 @@ afterEach(() => {
   }
 });
 
-/** Run `run` and return what it rejected with, or undefined if it resolved. */
-export async function captureThrown(run: () => Promise<unknown>): Promise<unknown> {
-  try {
-    await run();
-  } catch (err) {
-    return err;
-  }
-  return undefined;
+
+export { CONNECTION_ID, TENANT_ID, baseInput } from './apiConnectorMocks';
+
+/** Queues the first two create steps: inventory item, then offer. */
+export function respondOfferCreated(): void {
+  respond(200, {});
+  respond(201, { offerId: 'offer-abc' });
 }
+
+/** Queues all three create steps, ending in a published listing. */
+export function respondPublished(): void {
+  respondOfferCreated();
+  respond(200, { listingId: 'listing-999' });
+}
+
+/** Queues the GET offer lookup that updateListing starts with. */
+export function respondOfferLookup(listingDescription = 'desc'): void {
+  respond(200, { sku: 'item-1-abc123', listingDescription });
+}
+export { captureThrown } from './captureThrown';

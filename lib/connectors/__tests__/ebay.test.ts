@@ -6,11 +6,28 @@ import {
   baseInput,
   buildElectronicsInput,
   captureThrown,
+  respondPublished,
+  respondOfferCreated,
+  respondOfferLookup,
 } from './ebay.fixtures';
 import type { ElectronicsDetails } from '@/lib/types';
 import { apiFetch } from '../apiFetch';
 import { createListing, updateListing } from '../ebay';
 import { ConnectorPlatformError } from '../types';
+import { expectElectronicsText } from './electronicsAssertions';
+import { respond, respondAlways } from './apiResponses';
+
+function expectEbayFailure(thrown: unknown, code: string, message: string) {
+  expect(thrown).toBeInstanceOf(ConnectorPlatformError);
+  expect((thrown as ConnectorPlatformError).platform).toBe('ebay');
+  expect((thrown as ConnectorPlatformError).code).toBe(code);
+  expect((thrown as ConnectorPlatformError).message).toContain(message);
+}
+
+/** The body of the Create Inventory Item call, the first of the three create steps. */
+function sentInventoryBody(): unknown {
+  return vi.mocked(apiFetch).mock.calls[0][1]?.body;
+}
 
 describe('createListing', () => {
   it('makes the 3-step Create Inventory Item -> Offer -> Publish sequence and returns the offerId from the publish-confirmed flow', async () => {
@@ -44,13 +61,13 @@ describe('createListing', () => {
   });
 
   it('generates a unique SKU per call (containing the itemId) so repeated runs against the same item never collide', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 200, ok: true, body: { offerId: 'offer-x', listingId: 'listing-x' } });
+    respondAlways(200, { offerId: 'offer-x', listingId: 'listing-x' });
 
     await createListing(baseInput());
     const firstSkuUrl = vi.mocked(apiFetch).mock.calls[0][0] as string;
 
     vi.mocked(apiFetch).mockClear();
-    vi.mocked(apiFetch).mockResolvedValue({ status: 200, ok: true, body: { offerId: 'offer-y', listingId: 'listing-y' } });
+    respondAlways(200, { offerId: 'offer-y', listingId: 'listing-y' });
 
     await createListing(baseInput());
     const secondSkuUrl = vi.mocked(apiFetch).mock.calls[0][0] as string;
@@ -63,40 +80,28 @@ describe('createListing', () => {
 
 describe('createListing', () => {
   it('throws if the create-offer step never returns an offerId', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: {} });
+    respond(200, {});
+    respond(201, {});
 
     const thrown = await captureThrown(() => createListing(baseInput()));
 
-    expect(thrown).toBeInstanceOf(ConnectorPlatformError);
-    expect((thrown as ConnectorPlatformError).platform).toBe('ebay');
-    expect((thrown as ConnectorPlatformError).code).toBe('offer_bad_response');
-    expect((thrown as ConnectorPlatformError).message).toContain('did not include an offerId');
+    expectEbayFailure(thrown, 'offer_bad_response', 'did not include an offerId');
     expect(apiFetch).toHaveBeenCalledTimes(2);
   });
 
   it('throws if the publish step never returns a listingId, even on an ok:true response', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-abc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} });
+    respondOfferCreated();
+    respond(200, {});
 
     const thrown = await captureThrown(() => createListing(baseInput()));
 
-    expect(thrown).toBeInstanceOf(ConnectorPlatformError);
-    expect((thrown as ConnectorPlatformError).platform).toBe('ebay');
-    expect((thrown as ConnectorPlatformError).code).toBe('publish_bad_response');
-    expect((thrown as ConnectorPlatformError).message).toContain('did not include a listingId');
+    expectEbayFailure(thrown, 'publish_bad_response', 'did not include a listingId');
   });
 });
 
 describe('createListing', () => {
   it('sends the exact Create Inventory Item request body (availability, condition, product title/description) with Bearer + Content-Language headers, for a book listing', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-abc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { listingId: 'listing-999' } });
+    respondPublished();
 
     await createListing(baseInput());
 
@@ -116,27 +121,20 @@ describe('createListing', () => {
   });
 
   it('omits null book detail fields (isbn/publisher) from the description, keeping only author + condition -- no stray blank lines', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-abc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { listingId: 'listing-999' } });
+    respondPublished();
 
     await createListing(
       baseInput({ details: { isbn: null, author: 'Jane Austen', publisher: null, condition: 'Good' } }),
     );
 
-    const [, inventoryOptions] = vi.mocked(apiFetch).mock.calls[0];
-    const body = inventoryOptions?.body as { product: { description: string } };
+    const body = sentInventoryBody() as { product: { description: string } };
     expect(body.product.description).toBe('By Jane Austen\nCondition: Good');
   });
 });
 
 describe('createListing', () => {
   it('builds a clothing description (brand/size/color/condition) and maps an NWT condition to NEW for a clothing listing', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-abc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { listingId: 'listing-999' } });
+    respondPublished();
 
     await createListing(
       baseInput({
@@ -162,8 +160,7 @@ describe('createListing', () => {
       }),
     );
 
-    const [, inventoryOptions] = vi.mocked(apiFetch).mock.calls[0];
-    const body = inventoryOptions?.body as { condition: string; product: { description: string } };
+    const body = sentInventoryBody() as { condition: string; product: { description: string } };
     expect(body.condition).toBe('NEW');
     expect(body.product.description).toBe("Brand: Levi's\nSize: M\nColor: Blue\nCondition: NWT");
   });
@@ -171,10 +168,7 @@ describe('createListing', () => {
 
 describe('createListing', () => {
   it('maps a non-NWT clothing condition (e.g. EUC) to USED_GOOD and omits a null color from the description', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-abc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { listingId: 'listing-999' } });
+    respondPublished();
 
     await createListing(
       baseInput({
@@ -200,8 +194,7 @@ describe('createListing', () => {
       }),
     );
 
-    const [, inventoryOptions] = vi.mocked(apiFetch).mock.calls[0];
-    const body = inventoryOptions?.body as { condition: string; product: { description: string } };
+    const body = sentInventoryBody() as { condition: string; product: { description: string } };
     expect(body.condition).toBe('USED_GOOD');
     expect(body.product.description).toBe("Brand: Levi's\nSize: 32x30\nCondition: EUC");
   });
@@ -209,51 +202,40 @@ describe('createListing', () => {
 
 describe('createListing', () => {
   it('creates an electronics listing with brand/model/processor/condition in description and maps to USED_GOOD condition', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-elec' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { listingId: 'listing-elec' } });
+    respond(200, {});
+    respond(201, { offerId: 'offer-elec' });
+    respond(200, { listingId: 'listing-elec' });
 
     const input = buildElectronicsInput();
     const result = await createListing(input);
 
     expect(result).toEqual({ externalListingId: 'offer-elec' });
 
-    const [, inventoryOptions] = vi.mocked(apiFetch).mock.calls[0];
-    const body = inventoryOptions?.body as { condition: string; product: { description: string } };
+    const body = sentInventoryBody() as { condition: string; product: { description: string } };
     expect(body.condition).toBe('USED_GOOD');
     const description = body.product.description;
-    expect(description).toContain('Apple');
-    expect(description).toContain('MacBook Pro');
-    expect(description).toContain('M2');
-    expect(description).toContain('Excellent');
-    // Verify no book/clothing fields
-    expect(description).not.toContain('ISBN:');
-    expect(description).not.toContain('Size:');
+    expectElectronicsText(description);
   });
 
   it('maps an electronics condition of New to NEW (same "unused" bucket as clothing\'s NWT)', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-elec-new' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { listingId: 'listing-elec-new' } });
+    respond(200, {});
+    respond(201, { offerId: 'offer-elec-new' });
+    respond(200, { listingId: 'listing-elec-new' });
 
     const input = buildElectronicsInput();
     input.details = { ...(input.details as ElectronicsDetails), condition: 'New' };
     await createListing(input);
 
-    const [, inventoryOptions] = vi.mocked(apiFetch).mock.calls[0];
-    const body = inventoryOptions?.body as { condition: string };
+    const body = sentInventoryBody() as { condition: string };
     expect(body.condition).toBe('NEW');
   });
 });
 
 describe('createListing', () => {
   it('omits missing optional electronics fields (processor/ram/storage/screen/battery) from the description rather than leaving "null" lines', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-elec-min' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { listingId: 'listing-elec-min' } });
+    respond(200, {});
+    respond(201, { offerId: 'offer-elec-min' });
+    respond(200, { listingId: 'listing-elec-min' });
 
     const input = buildElectronicsInput();
     input.details = {
@@ -267,17 +249,13 @@ describe('createListing', () => {
     };
     await createListing(input);
 
-    const [, inventoryOptions] = vi.mocked(apiFetch).mock.calls[0];
-    const body = inventoryOptions?.body as { product: { description: string } };
+    const body = sentInventoryBody() as { product: { description: string } };
     expect(body.product.description).toBe('Brand: Apple\nModel: MacBook Pro\nCondition: Excellent');
     expect(body.product.description).not.toContain('null');
   });
 
   it('converts priceCents to the eBay price value with exact 2-decimal formatting at boundary values (1 cent, and a 4-digit-dollar price)', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-abc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { listingId: 'listing-999' } });
+    respondPublished();
     await createListing(baseInput({ priceCents: 1 }));
     const [, offerOptions1] = vi.mocked(apiFetch).mock.calls[1];
     expect((offerOptions1?.body as { pricingSummary: unknown }).pricingSummary).toEqual({
@@ -285,10 +263,9 @@ describe('createListing', () => {
     });
 
     vi.mocked(apiFetch).mockClear();
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-xyz' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { listingId: 'listing-xyz' } });
+    respond(200, {});
+    respond(201, { offerId: 'offer-xyz' });
+    respond(200, { listingId: 'listing-xyz' });
     await createListing(baseInput({ priceCents: 123456 }));
     const [, offerOptions2] = vi.mocked(apiFetch).mock.calls[1];
     expect((offerOptions2?.body as { pricingSummary: unknown }).pricingSummary).toEqual({
@@ -299,7 +276,7 @@ describe('createListing', () => {
 
 describe('createListing', () => {
   it('the SKU suffix is exactly 8 hex characters (uuidv4 sliced to 8), not the full uuid', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 200, ok: true, body: { offerId: 'offer-x', listingId: 'listing-x' } });
+    respondAlways(200, { offerId: 'offer-x', listingId: 'listing-x' });
 
     await createListing(baseInput());
     const skuUrl = vi.mocked(apiFetch).mock.calls[0][0] as string;
@@ -309,21 +286,17 @@ describe('createListing', () => {
   });
 
   it('throws inventory_item_<status> and never proceeds to Create Offer when the Create Inventory Item step fails', async () => {
-    vi.mocked(apiFetch).mockResolvedValueOnce({ status: 400, ok: false, body: { errors: [{ message: 'bad request' }] } });
+    respond(400, { errors: [{ message: 'bad request' }] });
 
     const thrown = await captureThrown(() => createListing(baseInput()));
 
-    expect(thrown).toBeInstanceOf(ConnectorPlatformError);
-    expect((thrown as ConnectorPlatformError).platform).toBe('ebay');
-    expect((thrown as ConnectorPlatformError).code).toBe('inventory_item_400');
-    expect((thrown as ConnectorPlatformError).message).toContain('inventory_item_400');
+    expectEbayFailure(thrown, 'inventory_item_400', 'inventory_item_400');
     expect(apiFetch).toHaveBeenCalledTimes(1);
   });
 
   it('throws offer_<status> and never proceeds to Publish when the Create Offer step fails', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 500, ok: false, body: { errors: [{ message: 'internal error' }] } });
+    respond(200, {});
+    respond(500, { errors: [{ message: 'internal error' }] });
 
     const thrown = await captureThrown(() => createListing(baseInput()));
 
@@ -335,10 +308,8 @@ describe('createListing', () => {
 
 describe('createListing', () => {
   it('throws publish_<status> when the Publish Offer step fails, after both prior steps succeeded', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-abc' } })
-      .mockResolvedValueOnce({ status: 503, ok: false, body: { errors: [{ message: 'service unavailable' }] } });
+    respondOfferCreated();
+    respond(503, { errors: [{ message: 'service unavailable' }] });
 
     const thrown = await captureThrown(() => createListing(baseInput()));
 
@@ -348,10 +319,7 @@ describe('createListing', () => {
   });
 
   it('sends the exact Create Offer request (headers + full body) for step 2', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-abc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { listingId: 'listing-999' } });
+    respondPublished();
 
     await createListing(baseInput());
 
@@ -372,10 +340,7 @@ describe('createListing', () => {
 
 describe('createListing', () => {
   it('sends the exact Publish Offer request (headers, method, URL) for step 3', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-abc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { listingId: 'listing-999' } });
+    respondPublished();
 
     await createListing(baseInput());
 
@@ -389,9 +354,8 @@ describe('createListing', () => {
   });
 
   it('throws offer_bad_response (not a TypeError crash) when the Create Offer step returns ok:true with a null body', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: null });
+    respond(200, {});
+    respond(201, null);
 
     const thrown = await captureThrown(() => createListing(baseInput()));
 
@@ -402,10 +366,8 @@ describe('createListing', () => {
 
 describe('createListing', () => {
   it('throws publish_bad_response (not a TypeError crash) when the Publish step returns ok:true with a null body', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-abc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: null });
+    respondOfferCreated();
+    respond(200, null);
 
     const thrown = await captureThrown(() => createListing(baseInput()));
 
@@ -417,36 +379,21 @@ describe('createListing', () => {
 describe('createListing', () => {
   it('scrubs the access token out of the thrown error message at each of the 3 failing steps (inventory item / offer / publish)', async () => {
     // Step 1 (inventory item) failure with the token echoed back in the error body.
-    vi.mocked(apiFetch).mockResolvedValueOnce({
-      status: 400,
-      ok: false,
-      body: { errors: [{ message: `bad request, saw token ${FAKE_SECRET_TOKEN}` }] },
-    });
+    respond(400, { errors: [{ message: `bad request, saw token ${FAKE_SECRET_TOKEN}` }] });
     const thrown1 = await captureThrown(() => createListing(baseInput()));
     expect((thrown1 as ConnectorPlatformError).message).not.toContain(FAKE_SECRET_TOKEN);
 
     // Step 2 (offer) failure with the token echoed back.
     vi.mocked(apiFetch).mockReset();
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({
-        status: 500,
-        ok: false,
-        body: { errors: [{ message: `internal error, saw token ${FAKE_SECRET_TOKEN}` }] },
-      });
+    respond(200, {});
+    respond(500, { errors: [{ message: `internal error, saw token ${FAKE_SECRET_TOKEN}` }] });
     const thrown2 = await captureThrown(() => createListing(baseInput()));
     expect((thrown2 as ConnectorPlatformError).message).not.toContain(FAKE_SECRET_TOKEN);
 
     // Step 3 (publish) failure with the token echoed back.
     vi.mocked(apiFetch).mockReset();
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 201, ok: true, body: { offerId: 'offer-abc' } })
-      .mockResolvedValueOnce({
-        status: 500,
-        ok: false,
-        body: { errors: [{ message: `internal error, saw token ${FAKE_SECRET_TOKEN}` }] },
-      });
+    respondOfferCreated();
+    respond(500, { errors: [{ message: `internal error, saw token ${FAKE_SECRET_TOKEN}` }] });
     const thrown3 = await captureThrown(() => createListing(baseInput()));
     expect((thrown3 as ConnectorPlatformError).message).not.toContain(FAKE_SECRET_TOKEN);
   });
@@ -454,7 +401,7 @@ describe('createListing', () => {
 
 describe('updateListing', () => {
   it('maps a 404 on the offer lookup to {ok:false, reason:"not_found"} instead of throwing', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 404, ok: false, body: { errors: [{ message: 'Offer not found' }] } });
+    respondAlways(404, { errors: [{ message: 'Offer not found' }] });
 
     const result = await updateListing('does-not-exist', TENANT_ID, CONNECTION_ID, { title: 'x' });
 
@@ -462,9 +409,8 @@ describe('updateListing', () => {
   });
 
   it('sends the exact GET offer request (URL, method, Bearer header)', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { sku: 'item-1-abc123', listingDescription: 'desc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} });
+    respondOfferLookup();
+    respond(200, {});
 
     await updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { title: 'New Title' });
 
@@ -475,9 +421,8 @@ describe('updateListing', () => {
   });
 
   it('a details-only patch (no title) still triggers the Inventory Item PUT', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { sku: 'item-1-abc123', listingDescription: 'desc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} });
+    respondOfferLookup();
+    respond(200, {});
 
     const result = await updateListing('offer-abc', TENANT_ID, CONNECTION_ID, {
       details: { isbn: null, author: 'A', publisher: null, condition: 'Good' },
@@ -521,7 +466,7 @@ describe('updateListing', () => {
   });
 
   it('throws offer_get_<status> (not not_found) when the GET offer lookup fails with a non-not-found-shaped error', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 500, ok: false, body: { errors: [{ message: 'internal error' }] } });
+    respondAlways(500, { errors: [{ message: 'internal error' }] });
 
     const thrown = await captureThrown(() => updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { title: 'x' }));
 
@@ -532,9 +477,8 @@ describe('updateListing', () => {
 
 describe('updateListing', () => {
   it('sends the exact Inventory Item PUT body for a title-only patch (condition omitted since patch.details is undefined)', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { sku: 'item-1-abc123', listingDescription: 'old desc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} });
+    respondOfferLookup('old desc');
+    respond(200, {});
 
     await updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { title: 'New Title' });
 
@@ -548,9 +492,8 @@ describe('updateListing', () => {
   });
 
   it('sends condition mapped from patch.details when a details patch is included alongside title', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { sku: 'item-1-abc123', listingDescription: 'old desc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} });
+    respondOfferLookup('old desc');
+    respond(200, {});
 
     await updateListing('offer-abc', TENANT_ID, CONNECTION_ID, {
       title: 'New Title',
@@ -563,9 +506,8 @@ describe('updateListing', () => {
   });
 
   it('maps a 404 on the Inventory Item PUT step to {ok:false, reason:"not_found"} instead of throwing', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { sku: 'item-1-abc123', listingDescription: 'desc' } })
-      .mockResolvedValueOnce({ status: 404, ok: false, body: { errors: [{ message: 'Invalid SKU' }] } });
+    respondOfferLookup();
+    respond(404, { errors: [{ message: 'Invalid SKU' }] });
 
     const result = await updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { title: 'x' });
 
@@ -575,9 +517,8 @@ describe('updateListing', () => {
 
 describe('updateListing', () => {
   it('throws inventory_item_update_<status> when the Inventory Item PUT fails with a non-not-found error', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { sku: 'item-1-abc123', listingDescription: 'desc' } })
-      .mockResolvedValueOnce({ status: 500, ok: false, body: { errors: [{ message: 'internal error' }] } });
+    respondOfferLookup();
+    respond(500, { errors: [{ message: 'internal error' }] });
 
     const thrown = await captureThrown(() => updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { title: 'x' }));
 
@@ -586,9 +527,8 @@ describe('updateListing', () => {
   });
 
   it('sends the exact Offer PUT body for a priceCents-only patch (sku + listingDescription carried over from the GET offer)', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { sku: 'item-1-abc123', listingDescription: 'carried desc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} });
+    respondOfferLookup('carried desc');
+    respond(200, {});
 
     await updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { priceCents: 2599 });
 
@@ -605,9 +545,8 @@ describe('updateListing', () => {
   });
 
   it('maps a 404 on the Offer PUT step to {ok:false, reason:"not_found"} instead of throwing', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { sku: 'item-1-abc123', listingDescription: 'desc' } })
-      .mockResolvedValueOnce({ status: 404, ok: false, body: { errors: [{ message: 'Invalid offer' }] } });
+    respondOfferLookup();
+    respond(404, { errors: [{ message: 'Invalid offer' }] });
 
     const result = await updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { priceCents: 999 });
 
@@ -617,9 +556,8 @@ describe('updateListing', () => {
 
 describe('updateListing', () => {
   it('throws offer_update_<status> when the Offer PUT fails with a non-not-found error', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { sku: 'item-1-abc123', listingDescription: 'desc' } })
-      .mockResolvedValueOnce({ status: 500, ok: false, body: { errors: [{ message: 'internal error' }] } });
+    respondOfferLookup();
+    respond(500, { errors: [{ message: 'internal error' }] });
 
     const thrown = await captureThrown(() => updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { priceCents: 999 }));
 
@@ -628,10 +566,9 @@ describe('updateListing', () => {
   });
 
   it('patches both title and priceCents in one call: GET offer, then PUT inventory_item, then PUT offer (3 calls total)', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { sku: 'item-1-abc123', listingDescription: 'desc' } })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} });
+    respondOfferLookup();
+    respond(200, {});
+    respond(200, {});
 
     const result = await updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { title: 'New Title', priceCents: 500 });
 
@@ -643,7 +580,7 @@ describe('updateListing', () => {
   });
 
   it('skips the Inventory Item PUT entirely when the GET offer response has no sku, even though title is patched', async () => {
-    vi.mocked(apiFetch).mockResolvedValueOnce({ status: 200, ok: true, body: { listingDescription: 'desc' } });
+    respond(200, { listingDescription: 'desc' });
 
     const result = await updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { title: 'New Title' });
 
@@ -654,7 +591,7 @@ describe('updateListing', () => {
 
 describe('updateListing', () => {
   it('a pure HTTP 404 (with a body message unrelated to any not-found phrase) is still classified as not_found -- isolates the status check from the text-based fallback', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 404, ok: false, body: { errors: [{ message: 'unrelated generic error text' }] } });
+    respondAlways(404, { errors: [{ message: 'unrelated generic error text' }] });
 
     const result = await updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { title: 'x' });
 
@@ -662,9 +599,8 @@ describe('updateListing', () => {
   });
 
   it('resolves sku/listingDescription to undefined (not a crash) when the GET offer response body is null', async () => {
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: null })
-      .mockResolvedValueOnce({ status: 200, ok: true, body: {} });
+    respond(200, null);
+    respond(200, {});
 
     const result = await updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { priceCents: 500 });
 
