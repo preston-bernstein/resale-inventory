@@ -7,6 +7,9 @@ import db from '@/lib/db';
 import { PHOTOS_ROOT } from '@/lib/photos';
 import { createTestTenant } from '../tenantFixtures';
 import { createItemSeeder } from './itemSeed';
+import { routeParams } from './routeAssertions';
+import { PATCH, POST } from '@/app/api/items/[id]/photos/route';
+import { DELETE, GET } from '@/app/api/items/[id]/photos/[photoId]/route';
 
 export const TINY_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
@@ -16,15 +19,14 @@ export function tinyPngFile(name = 'photo.png'): File {
   return new File([bytes], name, { type: 'image/png' });
 }
 
-export function getRequest(id: string, photoId: string, cookie = currentTenant?.cookieHeader) {
+function getRequest(id: string, photoId: string, cookie = currentTenant?.cookieHeader) {
   return new NextRequest(photoUrl(id, photoId), {
     method: 'GET',
     headers: cookie ? { Cookie: cookie } : undefined,
   });
 }
 
-export const createdItemDirs = new Set<string>();
-
+const createdItemDirs = new Set<string>();
 
 let currentTenant: ReturnType<typeof createTestTenant>;
 
@@ -50,11 +52,11 @@ export function photosUrl(id: string) {
   return `http://localhost/api/items/${id}/photos`;
 }
 
-export function photoUrl(id: string, photoId: string) {
+function photoUrl(id: string, photoId: string) {
   return `http://localhost/api/items/${id}/photos/${photoId}`;
 }
 
-export function uploadRequest(id: string, files: File[], headers?: Record<string, string>) {
+function uploadRequest(id: string, files: File[], headers?: Record<string, string>) {
   const fd = new FormData();
   for (const f of files) fd.append('files', f);
   const finalHeaders: Record<string, string> = { ...headers };
@@ -67,7 +69,7 @@ export function uploadRequest(id: string, files: File[], headers?: Record<string
   return new NextRequest(photosUrl(id), { method: 'POST', body: fd, headers: finalHeaders });
 }
 
-export function reorderRequest(id: string, order: string[], cookie = currentTenant?.cookieHeader) {
+function reorderRequest(id: string, order: string[], cookie = currentTenant?.cookieHeader) {
   return new NextRequest(photosUrl(id), {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
@@ -75,7 +77,7 @@ export function reorderRequest(id: string, order: string[], cookie = currentTena
   });
 }
 
-export function deleteRequest(id: string, photoId: string, cookie = currentTenant?.cookieHeader) {
+function deleteRequest(id: string, photoId: string, cookie = currentTenant?.cookieHeader) {
   return new NextRequest(photoUrl(id, photoId), {
     method: 'DELETE',
     headers: cookie ? { Cookie: cookie } : undefined,
@@ -113,17 +115,57 @@ export function usePhotoTenant() {
   });
 }
 
-export function seedThreePhotos(id: string): [string, string, string] {
-  const insert = db.prepare(
+/** Insert one item_photos row owned by the current tenant, without writing a file. */
+function insertPhotoRow(photoId: string, itemId: string, storedPath: string, sortOrder = 1) {
+  db.prepare(
     'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-  );
-  const p1 = uuidv4();
-  const p2 = uuidv4();
-  const p3 = uuidv4();
-  insert.run(p1, id, `${id}/p1.png`, 1, currentTenant.tenantId);
-  insert.run(p2, id, `${id}/p2.png`, 2, currentTenant.tenantId);
-  insert.run(p3, id, `${id}/p3.png`, 3, currentTenant.tenantId);
-  return [p1, p2, p3];
+  ).run(photoId, itemId, storedPath, sortOrder, currentTenant.tenantId);
+}
+
+/** insertPhotoRow() with a fresh id, which it returns. */
+export function seedPhoto(itemId: string, storedPath: string, sortOrder = 1): string {
+  const photoId = uuidv4();
+  insertPhotoRow(photoId, itemId, storedPath, sortOrder);
+  return photoId;
+}
+
+export function seedThreePhotos(id: string): [string, string, string] {
+  return [
+    seedPhoto(id, `${id}/p1.png`, 1),
+    seedPhoto(id, `${id}/p2.png`, 2),
+    seedPhoto(id, `${id}/p3.png`, 3),
+  ];
+}
+
+export function sortOrderOf(photoId: string): number {
+  const row = db.prepare('SELECT sort_order FROM item_photos WHERE id = ?').get(photoId) as {
+    sort_order: number;
+  };
+  return row.sort_order;
+}
+
+/** Call the upload route; sends one tiny PNG unless `files` says otherwise. */
+export function uploadFiles(id: string, files: File[] = [tinyPngFile()], headers?: Record<string, string>) {
+  return POST(uploadRequest(id, files, headers), routeParams({ id }));
+}
+
+/** Upload one tiny PNG through the route and return the stored photo. */
+export async function uploadOnePhoto(id: string): Promise<{ id: string; path: string }> {
+  const res = await uploadFiles(id);
+  const body = await res.json();
+  return body.photos[0];
+}
+
+export function getPhoto(id: string, photoId: string) {
+  return GET(getRequest(id, photoId), routeParams({ id, photoId }));
+}
+
+export function deletePhoto(id: string, photoId: string) {
+  return DELETE(deleteRequest(id, photoId), routeParams({ id, photoId }));
+}
+
+export function reorderPhotos(id: string, order: string[]) {
+  return PATCH(reorderRequest(id, order), routeParams({ id }));
 }
 
 export function notAnImageFile(name = 'not-image.png'): File {
