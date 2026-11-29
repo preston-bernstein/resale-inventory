@@ -1,18 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import db from '@/lib/db';
-import { bookRow, clothingRow, csvFile, electronicsRow, postImport, toCsv, useFreshImportTenant } from './importFixtures';
+import { bookRow, clothingRow, electronicsRow, importCsv, importRows, useFreshImportTenant } from './importFixtures';
 
 describe('POST /api/import › valid rows (1 of 3)', () => {
   useFreshImportTenant();
 
   it('imports a valid book row', async () => {
-    const csv = toCsv([bookRow({ isbn: '9780306406157' })]);
-    const formData = new FormData();
-    formData.append('file', csvFile(csv));
-
-    const res = await postImport(formData);
+    const { res, data } = await importRows([bookRow({ isbn: '9780306406157' })]);
     expect(res.status).toBe(200);
-    const data = await res.json();
     expect(data.imported).toBe(1);
     expect(data.errors).toEqual([]);
 
@@ -33,13 +28,8 @@ describe('POST /api/import › valid rows (2 of 3)', () => {
   useFreshImportTenant();
 
   it('imports a valid clothing row', async () => {
-    const csv = toCsv([clothingRow({ weight_oz: '12', pit_to_pit_in: '20.5' })]);
-    const formData = new FormData();
-    formData.append('file', csvFile(csv));
-
-    const res = await postImport(formData);
+    const { res, data } = await importRows([clothingRow({ weight_oz: '12', pit_to_pit_in: '20.5' })]);
     expect(res.status).toBe(200);
-    const data = await res.json();
     expect(data.imported).toBe(1);
     expect(data.errors).toEqual([]);
 
@@ -61,13 +51,8 @@ describe('POST /api/import › valid rows (3 of 3)', () => {
   useFreshImportTenant();
 
   it('imports a valid electronics row', async () => {
-    const csv = toCsv([electronicsRow({ processor: 'M2', ram_gb: '16', storage_gb: '512' })]);
-    const formData = new FormData();
-    formData.append('file', csvFile(csv));
-
-    const res = await postImport(formData);
+    const { res, data } = await importRows([electronicsRow({ processor: 'M2', ram_gb: '16', storage_gb: '512' })]);
     expect(res.status).toBe(200);
-    const data = await res.json();
     expect(data.imported).toBe(1);
     expect(data.errors).toEqual([]);
 
@@ -91,12 +76,7 @@ describe('POST /api/import › electronics rows (1 of 2)', () => {
   useFreshImportTenant();
 
   it('trims whitespace from an electronics row\'s brand/model/processor', async () => {
-    const csv = toCsv([electronicsRow({ brand: '  Apple  ', model: '  MacBook Pro  ', processor: '  M2  ' })]);
-    const formData = new FormData();
-    formData.append('file', csvFile(csv));
-
-    const res = await postImport(formData);
-    const data = await res.json();
+    const { data } = await importRows([electronicsRow({ brand: '  Apple  ', model: '  MacBook Pro  ', processor: '  M2  ' })]);
     expect(data.imported).toBe(1);
     const row = db.prepare(`
       SELECT ed.brand, ed.model, ed.processor, i.title FROM electronics_details ed JOIN items i ON i.id = ed.item_id
@@ -108,13 +88,8 @@ describe('POST /api/import › electronics rows (1 of 2)', () => {
   });
 
   it('treats a CSV with no processor column at all as null (never crashes on missing optional chaining)', async () => {
-    const csv = 'category,brand,model,condition,acquisition_cost_usd,acquisition_date\n' +
-      'electronics,Apple,MacBook Pro,Excellent,450.00,2024-01-01';
-    const formData = new FormData();
-    formData.append('file', csvFile(csv));
-
-    const res = await postImport(formData);
-    const data = await res.json();
+    const { data } = await importCsv('category,brand,model,condition,acquisition_cost_usd,acquisition_date\n' +
+      'electronics,Apple,MacBook Pro,Excellent,450.00,2024-01-01');
     expect(data.imported).toBe(1);
     expect(data.errors).toEqual([]);
     const row = db.prepare('SELECT processor FROM electronics_details').get() as { processor: unknown };
@@ -126,22 +101,12 @@ describe('POST /api/import › electronics rows (2 of 2)', () => {
   useFreshImportTenant();
 
   it('reports the exact invalid-field message for a rejected electronics numeric field', async () => {
-    const csv = toCsv([electronicsRow({ ram_gb: '-1' })]);
-    const formData = new FormData();
-    formData.append('file', csvFile(csv));
-
-    const res = await postImport(formData);
-    const data = await res.json();
+    const { data } = await importRows([electronicsRow({ ram_gb: '-1' })]);
     expect(data.errors[0].message).toBe('Invalid value(s): ram_gb.');
   });
 
   it('rejects an electronics row missing a required field (model)', async () => {
-    const csv = toCsv([electronicsRow({ model: '' })]);
-    const formData = new FormData();
-    formData.append('file', csvFile(csv));
-
-    const res = await postImport(formData);
-    const data = await res.json();
+    const { data } = await importRows([electronicsRow({ model: '' })]);
     expect(data.imported).toBe(0);
     expect(data.errors).toHaveLength(1);
     expect(data.errors[0].fields).toContain('model');
@@ -152,36 +117,21 @@ describe('POST /api/import › electronics numeric fields', () => {
   useFreshImportTenant();
 
   it('rejects an electronics row with an invalid numeric field (negative ram_gb)', async () => {
-    const csv = toCsv([electronicsRow({ ram_gb: '-1' })]);
-    const formData = new FormData();
-    formData.append('file', csvFile(csv));
-
-    const res = await postImport(formData);
-    const data = await res.json();
+    const { data } = await importRows([electronicsRow({ ram_gb: '-1' })]);
     expect(data.imported).toBe(0);
     expect(data.errors).toHaveLength(1);
     expect(data.errors[0].fields).toContain('ram_gb');
   });
 
   it('rejects an electronics row with a battery_health_pct outside 0-100', async () => {
-    const csv = toCsv([electronicsRow({ battery_health_pct: '101' })]);
-    const formData = new FormData();
-    formData.append('file', csvFile(csv));
-
-    const res = await postImport(formData);
-    const data = await res.json();
+    const { data } = await importRows([electronicsRow({ battery_health_pct: '101' })]);
     expect(data.imported).toBe(0);
     expect(data.errors).toHaveLength(1);
     expect(data.errors[0].fields).toContain('battery_health_pct');
   });
 
   it('treats an empty/non-numeric electronics numeric field as "not provided" (valid, null)', async () => {
-    const csv = toCsv([electronicsRow({ ram_gb: '', battery_cycle_count: '' })]);
-    const formData = new FormData();
-    formData.append('file', csvFile(csv));
-
-    const res = await postImport(formData);
-    const data = await res.json();
+    const { data } = await importRows([electronicsRow({ ram_gb: '', battery_cycle_count: '' })]);
     expect(data.imported).toBe(1);
     expect(data.errors).toEqual([]);
     const row = db.prepare(`

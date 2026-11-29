@@ -42,6 +42,34 @@ function sessionCount(): number {
   return (db.prepare('SELECT COUNT(*) as c FROM tenant_sessions').get() as { c: number }).c;
 }
 
+/** Run the middleware on a localhost request. */
+function send(path: string, headers?: Record<string, string>, method?: string) {
+  return middleware(new NextRequest(`http://localhost${path}`, { headers, method }));
+}
+
+/** send() carrying only the X-Authentik-Jwt header. */
+function sendWithJwt(path: string, jwt: string, method?: string) {
+  return send(path, { [JWT_HEADER]: jwt }, method);
+}
+
+/** Assert NextResponse.next()'s "pass through unchanged" response. */
+function expectPassThrough(res: Response) {
+  expect(res.status).toBe(200);
+  expect(res.headers.get('x-middleware-next')).toBe('1');
+}
+
+/** Make verification succeed for a fresh, unused email address, which is returned. */
+function verifyAsNewEmail(prefix: string): string {
+  const email = `${prefix}-${crypto.randomUUID()}@example.invalid`;
+  verifyAuthentikJwtMock.mockResolvedValue({ status: 'verified', email });
+  return email;
+}
+
+/** verifyAsNewEmail(), with a tenant already registered for that address. */
+function verifyAsNewTenant(prefix: string) {
+  createTenant(verifyAsNewEmail(prefix), TEST_PASSWORD);
+}
+
 beforeEach(() => {
   verifyAuthentikJwtMock.mockReset();
   resetForwardAuthOutcomeCountsForTests();
@@ -52,36 +80,28 @@ describe('FR9/AC5: an existing valid session short-circuits forward-auth entirel
     const tenant = createTestTenant();
     const before = sessionCount();
 
-    const req = new NextRequest('http://localhost/api/items', {
-      headers: {
+    const res = await send('/api/items', {
         Cookie: tenant.cookieHeader,
         [JWT_HEADER]: 'a-jwt-that-must-never-be-checked',
         'X-Authentik-Username': 'someone-else',
         'X-Authentik-Email': 'someone-else@example.com',
-      },
-    });
-
-    const res = await middleware(req);
+      });
 
     expect(verifyAuthentikJwtMock).not.toHaveBeenCalled();
     expect(sessionCount()).toBe(before);
-    expect(res.status).toBe(200);
     // NextResponse.next()'s internal marker for "pass through unchanged" --
     // confirms this isn't the rewritten-cookie response path.
-    expect(res.headers.get('x-middleware-next')).toBe('1');
+    expectPassThrough(res);
     expect(res.headers.get('set-cookie')).toBeNull();
   });
 });
 
 describe('FR10/AC2: no X-Authentik-Jwt header passes through exactly as if forward-auth did not exist', () => {
   it('a request with no forward-auth header and no session cookie is never handed to verifyAuthentikJwt', async () => {
-    const req = new NextRequest('http://localhost/api/items');
-
-    const res = await middleware(req);
+    const res = await send('/api/items');
 
     expect(verifyAuthentikJwtMock).not.toHaveBeenCalled();
-    expect(res.status).toBe(200);
-    expect(res.headers.get('x-middleware-next')).toBe('1');
+    expectPassThrough(res);
   });
 });
 
@@ -89,20 +109,15 @@ describe('NFR threat scenario: forged plaintext Authentik headers without a JWT 
   it('X-Authentik-Username/Email/Groups headers alone, with no X-Authentik-Jwt, never establish a session', async () => {
     const before = sessionCount();
 
-    const req = new NextRequest('http://localhost/api/items', {
-      headers: {
+    const res = await send('/api/items', {
         'X-Authentik-Username': 'attacker',
         'X-Authentik-Email': 'attacker@example.com',
         'X-Authentik-Groups': 'admin,superuser',
-      },
-    });
-
-    const res = await middleware(req);
+      });
 
     expect(verifyAuthentikJwtMock).not.toHaveBeenCalled();
     expect(sessionCount()).toBe(before);
-    expect(res.status).toBe(200);
-    expect(res.headers.get('x-middleware-next')).toBe('1');
+    expectPassThrough(res);
     expect(res.headers.get('set-cookie')).toBeNull();
   });
 });
@@ -110,44 +125,26 @@ describe('NFR threat scenario: forged plaintext Authentik headers without a JWT 
 
 describe('Path exemption (the lockout-bug fix): exempt paths never get rejected for an unmatched tenant › signup and login pages', () => {
   it('POST /api/auth/signup with a verified JWT but no matching tenant passes through instead of 403ing', async () => {
-    verifyAuthentikJwtMock.mockResolvedValue({
-      status: 'verified',
-      email: `no-tenant-${crypto.randomUUID()}@example.invalid`,
-    });
+    verifyAsNewEmail('no-tenant');
 
-    const req = new NextRequest('http://localhost/api/auth/signup', {
-      method: 'POST',
-      headers: { [JWT_HEADER]: 'verified-jwt' },
-    });
-
-    const res = await middleware(req);
+    const res = await sendWithJwt('/api/auth/signup', 'verified-jwt', 'POST');
 
     // The exempt-path check is the very first thing applyForwardAuth does --
     // it returns before ever looking at the session cookie or the JWT
     // header, so verification is never even attempted here.
     expect(verifyAuthentikJwtMock).not.toHaveBeenCalled();
-    expect(res.status).toBe(200);
-    expect(res.headers.get('x-middleware-next')).toBe('1');
+    expectPassThrough(res);
   });
 
   it('GET /login with a verified JWT but no matching tenant passes through instead of redirecting', async () => {
-    const req = new NextRequest('http://localhost/login', {
-      headers: { [JWT_HEADER]: 'verified-jwt' },
-    });
-
-    const res = await middleware(req);
+    const res = await sendWithJwt('/login', 'verified-jwt');
 
     expect(verifyAuthentikJwtMock).not.toHaveBeenCalled();
-    expect(res.status).toBe(200);
-    expect(res.headers.get('x-middleware-next')).toBe('1');
+    expectPassThrough(res);
   });
 
   it('GET /signup with a verified JWT but no matching tenant passes through instead of redirecting', async () => {
-    const req = new NextRequest('http://localhost/signup', {
-      headers: { [JWT_HEADER]: 'verified-jwt' },
-    });
-
-    const res = await middleware(req);
+    const res = await sendWithJwt('/signup', 'verified-jwt');
 
     expect(verifyAuthentikJwtMock).not.toHaveBeenCalled();
     expect(res.status).toBe(200);
@@ -156,24 +153,14 @@ describe('Path exemption (the lockout-bug fix): exempt paths never get rejected 
 
 describe('Path exemption (the lockout-bug fix): exempt paths never get rejected for an unmatched tenant › login and logout endpoints', () => {
   it('POST /api/auth/login with a verified JWT but no matching tenant passes through instead of 403ing', async () => {
-    const req = new NextRequest('http://localhost/api/auth/login', {
-      method: 'POST',
-      headers: { [JWT_HEADER]: 'verified-jwt' },
-    });
-
-    const res = await middleware(req);
+    const res = await sendWithJwt('/api/auth/login', 'verified-jwt', 'POST');
 
     expect(verifyAuthentikJwtMock).not.toHaveBeenCalled();
     expect(res.status).toBe(200);
   });
 
   it('POST /api/auth/logout with a verified JWT but no matching tenant passes through instead of 403ing', async () => {
-    const req = new NextRequest('http://localhost/api/auth/logout', {
-      method: 'POST',
-      headers: { [JWT_HEADER]: 'verified-jwt' },
-    });
-
-    const res = await middleware(req);
+    const res = await sendWithJwt('/api/auth/logout', 'verified-jwt', 'POST');
 
     expect(verifyAuthentikJwtMock).not.toHaveBeenCalled();
     expect(res.status).toBe(200);
@@ -203,11 +190,7 @@ describe('FR1/FR3/FR4/AC3 + 2026-08-01 fix: a present-but-invalid JWT is denied 
     verifyAuthentikJwtMock.mockResolvedValue({ status: 'invalid', reason: 'token_expired' });
     const before = sessionCount();
 
-    const req = new NextRequest('http://localhost/api/items', {
-      headers: { [JWT_HEADER]: 'this-fails-verification' },
-    });
-
-    const res = await middleware(req);
+    const res = await sendWithJwt('/api/items', 'this-fails-verification');
 
     expect(verifyAuthentikJwtMock).toHaveBeenCalledWith('this-fails-verification');
     expect(sessionCount()).toBe(before);
@@ -223,11 +206,7 @@ describe('FR1/FR3/FR4/AC3 + 2026-08-01 fix: a present-but-invalid JWT is denied 
   it('a present X-Authentik-Jwt that fails verification redirects to /login?sso_error=verification_failed for a page path', async () => {
     verifyAuthentikJwtMock.mockResolvedValue({ status: 'invalid', reason: 'invalid_signature' });
 
-    const req = new NextRequest('http://localhost/dashboard', {
-      headers: { [JWT_HEADER]: 'this-fails-verification' },
-    });
-
-    const res = await middleware(req);
+    const res = await sendWithJwt('/dashboard', 'this-fails-verification');
 
     expect(res.status).toBe(302);
     expect(res.headers.get('location')).toBe(
@@ -251,11 +230,7 @@ describe('FR1/FR3/FR4/AC3 + 2026-08-01 fix: a present-but-invalid JWT is denied 
     async (reason) => {
       verifyAuthentikJwtMock.mockResolvedValue({ status: 'invalid', reason });
 
-      const req = new NextRequest('http://localhost/api/items', {
-        headers: { [JWT_HEADER]: 'this-fails-verification' },
-      });
-
-      const res = await middleware(req);
+      const res = await sendWithJwt('/api/items', 'this-fails-verification');
 
       // The response is uniform across every reason (see
       // forwardAuthVerificationFailedResponse's doc comment: the reason must
@@ -277,11 +252,7 @@ describe('FR1/FR3/FR4/AC3 + 2026-08-01 fix: a present-but-invalid JWT is denied 
       keyId: 'some-key-id',
     });
 
-    const req = new NextRequest('http://localhost/api/items', {
-      headers: { [JWT_HEADER]: 'this-fails-verification' },
-    });
-
-    const res = await middleware(req);
+    const res = await sendWithJwt('/api/items', 'this-fails-verification');
     const bodyText = await res.text();
 
     expect(bodyText).not.toContain('unknown');
@@ -294,15 +265,10 @@ describe('not_configured is NOT a failure: it passes through exactly like no hea
     verifyAuthentikJwtMock.mockResolvedValue({ status: 'not_configured' });
     const before = sessionCount();
 
-    const req = new NextRequest('http://localhost/api/items', {
-      headers: { [JWT_HEADER]: 'irrelevant-since-unconfigured' },
-    });
-
-    const res = await middleware(req);
+    const res = await sendWithJwt('/api/items', 'irrelevant-since-unconfigured');
 
     expect(sessionCount()).toBe(before);
-    expect(res.status).toBe(200);
-    expect(res.headers.get('x-middleware-next')).toBe('1');
+    expectPassThrough(res);
     expect(res.headers.get('set-cookie')).toBeNull();
     expect(getForwardAuthOutcomeCounts().size).toBe(0);
   });
@@ -310,18 +276,12 @@ describe('not_configured is NOT a failure: it passes through exactly like no hea
 
 describe('An expired/invalid reseller_session cookie does not short-circuit -- forward-auth still runs', () => {
   it('a garbage session cookie value falls through to check the JWT header instead of trusting the cookie', async () => {
-    const email = `stale-cookie-${crypto.randomUUID()}@example.invalid`;
-    createTenant(email, TEST_PASSWORD);
-    verifyAuthentikJwtMock.mockResolvedValue({ status: 'verified', email });
+    verifyAsNewTenant('stale-cookie');
 
-    const req = new NextRequest('http://localhost/dashboard', {
-      headers: {
+    const res = await send('/dashboard', {
         Cookie: `${SESSION_COOKIE_NAME}=not-a-real-session-token`,
         [JWT_HEADER]: 'verified-jwt',
-      },
-    });
-
-    const res = await middleware(req);
+      });
 
     // resolveSession() rejects the garbage token, so the existing-session
     // short-circuit does NOT apply -- verifyAuthentikJwt gets called, unlike
@@ -334,14 +294,9 @@ describe('An expired/invalid reseller_session cookie does not short-circuit -- f
 
 describe('FR8/AC4: unmatched-tenant response shape on non-exempt paths', () => {
   it('returns 403 {"error": "authentik_identity_unmatched"} for an /api/* path', async () => {
-    const email = `unmatched-api-${crypto.randomUUID()}@example.invalid`;
-    verifyAuthentikJwtMock.mockResolvedValue({ status: 'verified', email });
+    verifyAsNewEmail('unmatched-api');
 
-    const req = new NextRequest('http://localhost/api/items', {
-      headers: { [JWT_HEADER]: 'verified-jwt' },
-    });
-
-    const res = await middleware(req);
+    const res = await sendWithJwt('/api/items', 'verified-jwt');
 
     expect(res.status).toBe(403);
     const body = await res.json();
@@ -349,14 +304,9 @@ describe('FR8/AC4: unmatched-tenant response shape on non-exempt paths', () => {
   });
 
   it('redirects to /login?sso_error=unmatched for a page path', async () => {
-    const email = `unmatched-page-${crypto.randomUUID()}@example.invalid`;
-    verifyAuthentikJwtMock.mockResolvedValue({ status: 'verified', email });
+    verifyAsNewEmail('unmatched-page');
 
-    const req = new NextRequest('http://localhost/dashboard', {
-      headers: { [JWT_HEADER]: 'verified-jwt' },
-    });
-
-    const res = await middleware(req);
+    const res = await sendWithJwt('/dashboard', 'verified-jwt');
 
     expect(res.headers.get('location')).toBe('http://localhost/login?sso_error=unmatched');
     // FR8/AC4 specifies 302 -- middleware.ts passes it explicitly to
@@ -367,15 +317,9 @@ describe('FR8/AC4: unmatched-tenant response shape on non-exempt paths', () => {
 
 describe('AC1: successful session establishment', () => {
   it('a verified JWT matching an existing tenant results in a reseller_session cookie on the response', async () => {
-    const email = `matched-${crypto.randomUUID()}@example.invalid`;
-    createTenant(email, TEST_PASSWORD);
-    verifyAuthentikJwtMock.mockResolvedValue({ status: 'verified', email });
+    verifyAsNewTenant('matched');
 
-    const req = new NextRequest('http://localhost/dashboard', {
-      headers: { [JWT_HEADER]: 'verified-jwt' },
-    });
-
-    const res = await middleware(req);
+    const res = await sendWithJwt('/dashboard', 'verified-jwt');
 
     expect(res.status).not.toBe(403);
     const setCookie = res.headers.get('set-cookie') ?? '';
@@ -385,18 +329,12 @@ describe('AC1: successful session establishment', () => {
   });
 
   it('preserves an unrelated pre-existing cookie on the request when rewriting in the new reseller_session cookie', async () => {
-    const email = `matched-with-other-cookie-${crypto.randomUUID()}@example.invalid`;
-    createTenant(email, TEST_PASSWORD);
-    verifyAuthentikJwtMock.mockResolvedValue({ status: 'verified', email });
+    verifyAsNewTenant('matched-with-other-cookie');
 
-    const req = new NextRequest('http://localhost/dashboard', {
-      headers: {
+    const res = await send('/dashboard', {
         Cookie: 'unrelated_cookie=some-value',
         [JWT_HEADER]: 'verified-jwt',
-      },
-    });
-
-    const res = await middleware(req);
+      });
 
     // The rewritten *request* (not the response) is what downstream page
     // components read -- NextResponse.next()'s request-header rewrite is
@@ -411,23 +349,15 @@ describe('AC1: successful session establishment', () => {
 
 describe('AC7: CSRF interaction -- Authentik headers must not be usable as a CSRF bypass', () => {
   it('a cross-origin mutating request with Authentik headers present is still rejected by the CSRF check', async () => {
-    verifyAuthentikJwtMock.mockResolvedValue({
-      status: 'verified',
-      email: `csrf-bypass-attempt-${crypto.randomUUID()}@example.invalid`,
-    });
+    verifyAsNewEmail('csrf-bypass-attempt');
 
-    const req = new NextRequest('http://localhost/api/items', {
-      method: 'POST',
-      headers: {
+    const res = await send('/api/items', {
         origin: 'http://evil.example.com',
         host: 'localhost:3000',
         [JWT_HEADER]: 'verified-jwt',
         'X-Authentik-Username': 'attacker',
         'X-Authentik-Email': 'attacker@example.com',
-      },
-    });
-
-    const res = await middleware(req);
+      }, 'POST');
 
     expect(res.status).toBe(403);
     const body = await res.json();

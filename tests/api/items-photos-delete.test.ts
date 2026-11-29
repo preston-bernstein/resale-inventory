@@ -4,26 +4,17 @@ import fs from 'fs';
 import path from 'path';
 import db from '@/lib/db';
 import { PHOTOS_ROOT } from '@/lib/photos';
-import { DELETE } from '@/app/api/items/[id]/photos/[photoId]/route';
-import { POST } from '@/app/api/items/[id]/photos/route';
-import { deleteRequest, getCurrentTenant, insertClothingItem, tinyPngFile, uploadRequest, usePhotoTenant } from './photoFixtures';
+import { deletePhoto, insertClothingItem, seedPhoto, seedThreePhotos, sortOrderOf, uploadOnePhoto, usePhotoTenant } from './photoFixtures';
+import { expectJsonError, failNextTransaction, muteConsoleError } from './routeAssertions';
 
 describe('/api/items/[id]/photos/[photoId] (DELETE) › delete (1 of 3)', () => {
   usePhotoTenant();
 
   it('delete removes the row and compacts remaining sort_order; response reflects the change', async () => {
     const id = insertClothingItem();
-    const insert = db.prepare(
-      'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-    );
-    const p1 = uuidv4();
-    const p2 = uuidv4();
-    const p3 = uuidv4();
-    insert.run(p1, id, `${id}/p1.png`, 1, getCurrentTenant().tenantId);
-    insert.run(p2, id, `${id}/p2.png`, 2, getCurrentTenant().tenantId);
-    insert.run(p3, id, `${id}/p3.png`, 3, getCurrentTenant().tenantId);
+    const [p1, p2, p3] = seedThreePhotos(id);
 
-    const res = await DELETE(deleteRequest(id, p2), { params: Promise.resolve({ id, photoId: p2 }) });
+    const res = await deletePhoto(id, p2);
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.photos.map((p: { id: string }) => p.id)).toEqual([p1, p3]);
@@ -40,16 +31,10 @@ describe('/api/items/[id]/photos/[photoId] (DELETE) › delete (1 of 3)', () => 
     // body.photos above passes even if the actual DB UPDATE never ran.
     // Re-query the DB directly to confirm p3's sort_order (3 -> 2) was
     // actually persisted, not just reflected in the JSON response.
-    const p3Row = db.prepare('SELECT sort_order FROM item_photos WHERE id = ?').get(p3) as {
-      sort_order: number;
-    };
-    expect(p3Row.sort_order).toBe(2);
+    expect(sortOrderOf(p3)).toBe(2);
     // p1 already had sort_order 1 == its newSortOrder (1), so the UPDATE is
     // skipped for it — confirms the boundary on the other side of `!==`.
-    const p1Row = db.prepare('SELECT sort_order FROM item_photos WHERE id = ?').get(p1) as {
-      sort_order: number;
-    };
-    expect(p1Row.sort_order).toBe(1);
+    expect(sortOrderOf(p1)).toBe(1);
   });
 });
 
@@ -62,15 +47,7 @@ describe('/api/items/[id]/photos/[photoId] (DELETE) › delete (2 of 3)', () => 
     // row at 1) — the `if (row.sort_order !== newSortOrder)` guard has to be
     // verified by counting actual UPDATE statement executions instead.
     const id = insertClothingItem();
-    const insert = db.prepare(
-      'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-    );
-    const p1 = uuidv4();
-    const p2 = uuidv4();
-    const p3 = uuidv4();
-    insert.run(p1, id, `${id}/p1.png`, 1, getCurrentTenant().tenantId);
-    insert.run(p2, id, `${id}/p2.png`, 2, getCurrentTenant().tenantId);
-    insert.run(p3, id, `${id}/p3.png`, 3, getCurrentTenant().tenantId);
+    const [, p2] = seedThreePhotos(id);
 
     let updateCalls = 0;
     const realPrepare = db.prepare.bind(db);
@@ -92,7 +69,7 @@ describe('/api/items/[id]/photos/[photoId] (DELETE) › delete (2 of 3)', () => 
       // Deleting p2 (middle) leaves p1 (already sort_order 1, needs no
       // UPDATE) and p3 (sort_order 3 -> 2, needs exactly one UPDATE) — so
       // exactly 1 UPDATE call is correct, not 2.
-      const res = await DELETE(deleteRequest(id, p2), { params: Promise.resolve({ id, photoId: p2 }) });
+      const res = await deletePhoto(id, p2);
       expect(res.status).toBe(200);
     } finally {
       prepareSpy.mockRestore();
@@ -107,14 +84,11 @@ describe('/api/items/[id]/photos/[photoId] (DELETE) › delete (3 of 3)', () => 
 
   it('delete removes the file from disk', async () => {
     const id = insertClothingItem();
-    const uploadRes = await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
-    const uploadBody = await uploadRes.json();
-    const photoId = uploadBody.photos[0].id as string;
-    const relPath = uploadBody.photos[0].path as string;
+    const { id: photoId, path: relPath } = await uploadOnePhoto(id);
     const fullPath = path.join(PHOTOS_ROOT, relPath);
     expect(fs.existsSync(fullPath)).toBe(true);
 
-    const res = await DELETE(deleteRequest(id, photoId), { params: Promise.resolve({ id, photoId }) });
+    const res = await deletePhoto(id, photoId);
     expect(res.status).toBe(200);
     expect(fs.existsSync(fullPath)).toBe(false);
   });
@@ -126,24 +100,17 @@ describe('/api/items/[id]/photos/[photoId] (DELETE) › delete errors (1 of 2)',
   it('deleting a non-existent photoId returns 404', async () => {
     const id = insertClothingItem();
     const missingPhotoId = uuidv4();
-    const res = await DELETE(deleteRequest(id, missingPhotoId), {
-      params: Promise.resolve({ id, photoId: missingPhotoId }),
-    });
-    expect(res.status).toBe(404);
-    const body = await res.json();
-    expect(body.error).toMatch(/Photo not found/);
+    const res = await deletePhoto(id, missingPhotoId);
+    await expectJsonError(res, 404, /Photo not found/);
   });
 
   it('deleting a photoId that belongs to a different item returns 404 (IDOR defense)', async () => {
     const idA = insertClothingItem();
     const idB = insertClothingItem();
-    const photoId = uuidv4();
-    db.prepare(
-      'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-    ).run(photoId, idA, `${idA}/p1.png`, 1, getCurrentTenant().tenantId);
+    const photoId = seedPhoto(idA, `${idA}/p1.png`);
 
     // Attempt to delete idA's photo while scoped under idB.
-    const res = await DELETE(deleteRequest(idB, photoId), { params: Promise.resolve({ id: idB, photoId }) });
+    const res = await deletePhoto(idB, photoId);
     expect(res.status).toBe(404);
 
     // Row must still exist under idA, untouched.
@@ -156,22 +123,15 @@ describe('/api/items/[id]/photos/[photoId] (DELETE) › delete errors (2 of 2)',
   usePhotoTenant();
 
   it('deleting with a malformed (non-UUIDv4) item id returns 400', async () => {
-    const res = await DELETE(deleteRequest('not-a-uuid', uuidv4()), {
-      params: Promise.resolve({ id: 'not-a-uuid', photoId: uuidv4() }),
-    });
-    expect(res.status).toBe(400);
-    const body = await res.json();
-    expect(body.error).toBe('Invalid item id.');
+    const res = await deletePhoto('not-a-uuid', uuidv4());
+    await expectJsonError(res, 400, 'Invalid item id.');
   });
 
   it('deleting the only photo leaves an empty photos array', async () => {
     const id = insertClothingItem();
-    const photoId = uuidv4();
-    db.prepare(
-      'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-    ).run(photoId, id, `${id}/only.png`, 1, getCurrentTenant().tenantId);
+    const photoId = seedPhoto(id, `${id}/only.png`);
 
-    const res = await DELETE(deleteRequest(id, photoId), { params: Promise.resolve({ id, photoId }) });
+    const res = await deletePhoto(id, photoId);
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.photos).toEqual([]);
@@ -197,14 +157,11 @@ describe('/api/items/[id]/photos/[photoId] (DELETE) › delete file handling (1 
     // invoked at all.
     const id = insertClothingItem();
     fs.mkdirSync(path.join(PHOTOS_ROOT, id), { recursive: true });
-    const photoId = uuidv4();
-    db.prepare(
-      'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-    ).run(photoId, id, '', 1, getCurrentTenant().tenantId);
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const photoId = seedPhoto(id, '');
+    const errSpy = muteConsoleError();
 
     try {
-      const res = await DELETE(deleteRequest(id, photoId), { params: Promise.resolve({ id, photoId }) });
+      const res = await deletePhoto(id, photoId);
       // targetPath is null, so DELETE skips the unlink entirely but still
       // succeeds in removing the DB row (unlink is best-effort / guarded by
       // `if (targetPath)`) — and never touches the filesystem, so no error
@@ -224,16 +181,13 @@ describe('/api/items/[id]/photos/[photoId] (DELETE) › delete file handling (2 
 
   it('an ENOENT (already-missing file) on unlink is tolerated silently — no error logged', async () => {
     const id = insertClothingItem();
-    const photoId = uuidv4();
     // Row references a file that was never actually written to disk —
     // fs.unlinkSync will genuinely throw ENOENT.
-    db.prepare(
-      'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-    ).run(photoId, id, `${id}/never-written.png`, 1, getCurrentTenant().tenantId);
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const photoId = seedPhoto(id, `${id}/never-written.png`);
+    const errSpy = muteConsoleError();
 
     try {
-      const res = await DELETE(deleteRequest(id, photoId), { params: Promise.resolve({ id, photoId }) });
+      const res = await deletePhoto(id, photoId);
       expect(res.status).toBe(200);
       expect(errSpy).not.toHaveBeenCalled();
     } finally {
@@ -247,11 +201,9 @@ describe('/api/items/[id]/photos/[photoId] (DELETE) › delete file handling (3 
 
   it('a non-ENOENT unlink error is tolerated but logged (request still succeeds, 200)', async () => {
     const id = insertClothingItem();
-    const uploadRes = await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
-    const uploadBody = await uploadRes.json();
-    const photoId = uploadBody.photos[0].id as string;
+    const { id: photoId } = await uploadOnePhoto(id);
 
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const errSpy = muteConsoleError();
     const unlinkSpy = vi.spyOn(fs, 'unlinkSync').mockImplementationOnce(() => {
       const err = new Error('permission denied') as NodeJS.ErrnoException;
       err.code = 'EACCES';
@@ -259,7 +211,7 @@ describe('/api/items/[id]/photos/[photoId] (DELETE) › delete file handling (3 
     });
 
     try {
-      const res = await DELETE(deleteRequest(id, photoId), { params: Promise.resolve({ id, photoId }) });
+      const res = await deletePhoto(id, photoId);
       // Non-ENOENT unlink failures do not fail the request — the DB row is
       // already deleted, which is the source of truth.
       expect(res.status).toBe(200);
@@ -279,21 +231,14 @@ describe('/api/items/[id]/photos/[photoId] (DELETE) › delete file handling (4 
 
   it('an unexpected error during the delete transaction is caught and returns 500', async () => {
     const id = insertClothingItem();
-    const photoId = uuidv4();
-    db.prepare(
-      'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-    ).run(photoId, id, `${id}/p1.png`, 1, getCurrentTenant().tenantId);
+    const photoId = seedPhoto(id, `${id}/p1.png`);
 
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const txnSpy = vi.spyOn(db, 'transaction').mockReturnValueOnce((() => {
-      throw new Error('simulated transaction failure');
-    }) as unknown as ReturnType<typeof db.transaction>);
+    const errSpy = muteConsoleError();
+    const txnSpy = failNextTransaction();
 
     try {
-      const res = await DELETE(deleteRequest(id, photoId), { params: Promise.resolve({ id, photoId }) });
-      expect(res.status).toBe(500);
-      const body = await res.json();
-      expect(body.error).toBe('Internal server error.');
+      const res = await deletePhoto(id, photoId);
+      await expectJsonError(res, 500, 'Internal server error.');
       expect(errSpy).toHaveBeenCalledWith(
         'DELETE /api/items/[id]/photos/[photoId] error:',
         expect.any(Error),

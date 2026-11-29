@@ -26,7 +26,7 @@ const CSV_COLUMNS = [
 
 export type CsvRow = Partial<Record<(typeof CSV_COLUMNS)[number], string>>;
 
-export function toCsv(rows: CsvRow[]): string {
+function toCsv(rows: CsvRow[]): string {
   const header = CSV_COLUMNS.join(',');
   const lines = rows.map((row) =>
     CSV_COLUMNS.map((col) => {
@@ -90,6 +90,25 @@ export async function postImport(body: FormData | string, headers: Record<string
     body: body as unknown as BodyInit,
   });
   return POST(req);
+}
+
+/** Upload `text` as the CSV file and return the response with its parsed JSON body. */
+export async function importCsv(text: string, name?: string) {
+  const formData = new FormData();
+  formData.append('file', csvFile(text, name));
+  return postForJson(formData);
+}
+
+/** postImport() plus the parsed JSON body. */
+export async function postForJson(body: FormData | string, headers?: Record<string, string>) {
+  const res = await postImport(body, headers);
+  const data = await res.json();
+  return { res, data };
+}
+
+/** importCsv() for a list of row objects. */
+export function importRows(rows: CsvRow[]) {
+  return importCsv(toCsv(rows));
 }
 
 function cleanTables() {
