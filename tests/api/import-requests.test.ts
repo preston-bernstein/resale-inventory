@@ -1,23 +1,18 @@
 import { describe, it, expect, vi } from 'vitest';
 import db from '@/lib/db';
-import { bookRow, clothingRow, csvFile, postImport, toCsv, useFreshImportTenant } from './importFixtures';
+import { bookRow, clothingRow, csvFile, importCsv, importRows, postForJson, postImport, useFreshImportTenant } from './importFixtures';
 
 describe('POST /api/import › batches and empty files', () => {
   useFreshImportTenant();
 
   it('a batch with valid and invalid rows partially succeeds', async () => {
-    const csv = toCsv([
+    const { res, data } = await importRows([
       bookRow({ title: 'Good Book' }),
       bookRow({ title: 'Bad Book', author: '' }),
       clothingRow({ title: 'Good Jacket' }),
       clothingRow({ title: 'Bad Jacket', acquisition_date: 'not-a-date' }),
     ]);
-    const formData = new FormData();
-    formData.append('file', csvFile(csv));
-
-    const res = await postImport(formData);
     expect(res.status).toBe(200);
-    const data = await res.json();
     expect(data.imported).toBe(2);
     expect(data.errors).toHaveLength(2);
     expect(data.errors.map((e: { row: number }) => e.row)).toEqual([3, 5]);
@@ -28,24 +23,15 @@ describe('POST /api/import › batches and empty files', () => {
   });
 
   it('an empty file (headers only) imports nothing and errors nothing', async () => {
-    const csv = toCsv([]);
-    const formData = new FormData();
-    formData.append('file', csvFile(csv));
-
-    const res = await postImport(formData);
+    const { res, data } = await importRows([]);
     expect(res.status).toBe(200);
-    const data = await res.json();
     expect(data.imported).toBe(0);
     expect(data.errors).toEqual([]);
   });
 
   it('a fully empty file (no content) imports nothing', async () => {
-    const formData = new FormData();
-    formData.append('file', csvFile(''));
-
-    const res = await postImport(formData);
+    const { res, data } = await importCsv('');
     expect(res.status).toBe(200);
-    const data = await res.json();
     expect(data.imported).toBe(0);
     expect(data.errors).toEqual([]);
   });
@@ -58,9 +44,8 @@ describe('POST /api/import › form errors', () => {
     const formData = new FormData();
     formData.append('not-file', 'irrelevant');
 
-    const res = await postImport(formData);
+    const { res, data } = await postForJson(formData);
     expect(res.status).toBe(400);
-    const data = await res.json();
     expect(data.error).toBe('No file provided');
   });
 
@@ -68,18 +53,16 @@ describe('POST /api/import › form errors', () => {
     const formData = new FormData();
     formData.append('file', 'just a plain string, not a File');
 
-    const res = await postImport(formData);
+    const { res, data } = await postForJson(formData);
     expect(res.status).toBe(400);
-    const data = await res.json();
     expect(data.error).toBe('No file provided');
   });
 
   it('returns 400 for invalid multipart form data', async () => {
-    const res = await postImport('not-valid-multipart-body', {
+    const { res, data } = await postForJson('not-valid-multipart-body', {
       'content-type': 'multipart/form-data',
     });
     expect(res.status).toBe(400);
-    const data = await res.json();
     expect(data.error).toBe('Invalid multipart form data');
   });
 
@@ -98,13 +81,8 @@ describe('POST /api/import › BOM headers', () => {
   useFreshImportTenant();
 
   it('normalizes a BOM-prefixed header key', async () => {
-    const csv = '﻿category,title,author,publisher,isbn,condition,acquisition_cost_usd,acquisition_date\n' +
-      'book,BOM Book,BOM Author,,,Good,10.00,2024-01-01';
-    const formData = new FormData();
-    formData.append('file', csvFile(csv));
-
-    const res = await postImport(formData);
-    const data = await res.json();
+    const { data } = await importCsv('﻿category,title,author,publisher,isbn,condition,acquisition_cost_usd,acquisition_date\n' +
+      'book,BOM Book,BOM Author,,,Good,10.00,2024-01-01');
     expect(data.imported).toBe(1);
     expect(data.errors).toEqual([]);
     const row = db.prepare('SELECT title FROM items').get() as { title: string };
@@ -112,29 +90,32 @@ describe('POST /api/import › BOM headers', () => {
   });
 });
 
+/** Make the next db.transaction() call throw `error`, import an empty file, and return the outcome. */
+async function importWithFailingTransaction(error: Error) {
+  const spy = vi.spyOn(db, 'transaction').mockImplementation(() => {
+    return (() => {
+      throw error;
+    }) as unknown as ReturnType<typeof db.transaction>;
+  });
+  try {
+    return await importRows([]);
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+function sqliteError(message: string, code: string): Error {
+  return Object.assign(new Error(message), { code });
+}
+
 describe('POST /api/import › database errors (1 of 2)', () => {
   useFreshImportTenant();
 
   describe('DB-level constraint failure mapping (mocked)', () => {
     it('maps a SQLITE_CONSTRAINT_CHECK failure to 422', async () => {
-      const spy = vi.spyOn(db, 'transaction').mockImplementation(() => {
-        return (() => {
-          const err = new Error('check failed') as Error & { code: string };
-          err.code = 'SQLITE_CONSTRAINT_CHECK';
-          throw err;
-        }) as unknown as ReturnType<typeof db.transaction>;
-      });
-      try {
-        const csv = toCsv([]);
-        const formData = new FormData();
-        formData.append('file', csvFile(csv));
-        const res = await postImport(formData);
-        expect(res.status).toBe(422);
-        const data = await res.json();
-        expect(data.error).toBe('Validation failed.');
-      } finally {
-        spy.mockRestore();
-      }
+      const { res, data } = await importWithFailingTransaction(sqliteError('check failed', 'SQLITE_CONSTRAINT_CHECK'));
+      expect(res.status).toBe(422);
+      expect(data.error).toBe('Validation failed.');
     });
   });
 });
@@ -144,43 +125,15 @@ describe('POST /api/import › database errors (2 of 2)', () => {
 
   describe('DB-level constraint failure mapping (mocked)', () => {
     it('maps a SQLITE_CONSTRAINT_UNIQUE failure to 409', async () => {
-      const spy = vi.spyOn(db, 'transaction').mockImplementation(() => {
-        return (() => {
-          const err = new Error('unique failed') as Error & { code: string };
-          err.code = 'SQLITE_CONSTRAINT_UNIQUE';
-          throw err;
-        }) as unknown as ReturnType<typeof db.transaction>;
-      });
-      try {
-        const csv = toCsv([]);
-        const formData = new FormData();
-        formData.append('file', csvFile(csv));
-        const res = await postImport(formData);
-        expect(res.status).toBe(409);
-        const data = await res.json();
-        expect(data.error).toBe('Conflicts with an existing record.');
-      } finally {
-        spy.mockRestore();
-      }
+      const { res, data } = await importWithFailingTransaction(sqliteError('unique failed', 'SQLITE_CONSTRAINT_UNIQUE'));
+      expect(res.status).toBe(409);
+      expect(data.error).toBe('Conflicts with an existing record.');
     });
 
     it('maps an unrecognized error to 500', async () => {
-      const spy = vi.spyOn(db, 'transaction').mockImplementation(() => {
-        return (() => {
-          throw new Error('something else broke');
-        }) as unknown as ReturnType<typeof db.transaction>;
-      });
-      try {
-        const csv = toCsv([]);
-        const formData = new FormData();
-        formData.append('file', csvFile(csv));
-        const res = await postImport(formData);
-        expect(res.status).toBe(500);
-        const data = await res.json();
-        expect(data.error).toBe('Internal server error');
-      } finally {
-        spy.mockRestore();
-      }
+      const { res, data } = await importWithFailingTransaction(new Error('something else broke'));
+      expect(res.status).toBe(500);
+      expect(data.error).toBe('Internal server error');
     });
   });
 });

@@ -1,14 +1,14 @@
-import { vi } from 'vitest';
-import type { Mock } from 'vitest';
+import type { Connector } from '@/lib/connectors/types';
+import type { PageSubject } from './playwrightSubject';
+import { sessionMocks } from './playwrightConnectorFixtures';
 import type { ListingInput } from '@/lib/connectors/types';
-import { enforcePacing } from '@/lib/connectors/pacing';
+import { mockEnforcePacing } from './playwrightPacingMock';
+import { buildBookInput, jacketInput, makeFakePageWith, wireSessionTo } from './playwrightListingBuilders';
 import {
-  buildBookInput,
-  buildClothingInput,
-  makeFakePageWith,
-  wireSessionTo,
-} from './playwrightListingBuilders';
-import { mockWithSession, mockScrubSecrets } from './playwrightScrubSpyFixtures';
+  mockWithSession,
+  loadRealScrubSecrets,
+  resetMocksKeepingScrub,
+} from './playwrightConnectorFixtures';
 
 // This suite mocks the shared Playwright session module
 // (playwrightSession.ts's withSession/validateSessionReadOnly) and the
@@ -27,29 +27,14 @@ import { mockWithSession, mockScrubSecrets } from './playwrightScrubSpyFixtures'
 // field/photo-upload assertions still exercise real behavior, while
 // withSession/validateSessionReadOnly (the only exports that touch
 // playwright/credentials) stay mocked.
-vi.mock('@/lib/connectors/pacing', () => ({
-  enforcePacing: vi.fn(),
-}));
-
-export const mockEnforcePacing = enforcePacing as unknown as Mock;
-
-export let realScrubSecrets: (typeof import('@/lib/connectors/scrub'))['scrubSecrets'];
-
 export const CONNECTION_ID = 'vinted-conn-1';
 
 export const ITEM_ID = 'vinted-item-1';
 
 export const EXTERNAL_LISTING_ID = 'VINTED-LISTING-1';
 
-export function buildListingInput(): ListingInput {
-  return buildClothingInput(CONNECTION_ID, ITEM_ID, { title: 'Test Jacket', priceCents: 4500, color: 'Blue' });
-}
+export const buildListingInput = (): ListingInput => jacketInput(CONNECTION_ID, ITEM_ID);
 
-// Fake Playwright `Page` -- only used directly by the suspension-
-// classification tests below, which invoke the SessionHooks#validateSession
-// hook this file builds (captured from a mocked withSession/
-// validateSessionReadOnly call) against it, simulating what
-// playwrightSession.ts's real (non-mocked) implementation would pass in.
 export function makeFakePage(overrides: Parameters<typeof makeFakePageWith>[1] = {}) {
   return makeFakePageWith({ url: () => `https://www.vinted.com/items/${EXTERNAL_LISTING_ID}`, isVisible: false }, overrides);
 }
@@ -59,34 +44,24 @@ export function buildBookListingInput(): ListingInput {
   return buildBookInput(CONNECTION_ID, 'vinted-book-item-1');
 }
 
-/**
- * Wires the mocked withSession to actually invoke the callback passed to
- * it (the real createListingAction/updateListingAction/markSoldAction/
- * delistAction closures) against `page` -- rather than just recording that
- * withSession was called. This is what lets the tests below exercise the
- * real Playwright-interaction code (navigation, fills, id extraction) that
- * the rest of this file deliberately never reaches.
- */
 export function wireRealSession(page: ReturnType<typeof makeFakePage>) {
   wireSessionTo(mockWithSession, page);
 }
 
-export const beforeAllVintedPlaywrightAction = async () => {
-  const actual = await vi.importActual<typeof import('@/lib/connectors/scrub')>('@/lib/connectors/scrub');
-  realScrubSecrets = actual.scrubSecrets;
-};
+export const beforeAllVintedPlaywrightAction = loadRealScrubSecrets;
 
-export const beforeEachVintedPlaywrightAction = () => {
-  // resetAllMocks (not clearAllMocks) -- several tests below set
-  // mockEnforcePacing's implementation to throw; clearAllMocks only
-  // clears call history, leaving that throwing implementation to leak
-  // into the next test. resetAllMocks restores every mock to a bare
-  // vi.fn() with no implementation, so enforcePacing is a no-op again by
-  // default. scrubSecrets is the one exception -- restore its real
-  // passthrough implementation immediately after, since resetAllMocks
-  // strips that too and several tests need the real scrubbing behavior.
-  vi.resetAllMocks();
-  mockScrubSecrets.mockImplementation(realScrubSecrets);
-};
+export const beforeEachVintedPlaywrightAction = resetMocksKeepingScrub;
 
-export { mockRecordSuspensionSignal, mockValidateSessionReadOnly, mockWithSession, mockScrubSecrets } from './playwrightScrubSpyFixtures';
+export { mockScrubSecrets } from './playwrightConnectorFixtures';
+
+export function vintedSubject(connector: Connector): PageSubject {
+  return {
+    platform: 'vinted',
+    connector,
+    mocks: { ...sessionMocks, enforcePacing: mockEnforcePacing },
+    makeFakePage,
+    wireRealSession,
+    newTarget: () => ({ connectionId: CONNECTION_ID, listingId: EXTERNAL_LISTING_ID, input: buildListingInput() }),
+  };
+}
+

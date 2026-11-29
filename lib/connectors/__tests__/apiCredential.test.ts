@@ -59,6 +59,17 @@ const afterEachCacheTTLExpiry = () => {
   vi.useRealTimers();
 };
 
+/** Populates the token cache, then forgets the credential read that filled it. */
+async function cacheThenForgetReads(connectionId: string, exchangeFn: Parameters<typeof getFreshAccessToken>[2]) {
+  await getFreshAccessToken(TENANT_ID, connectionId, exchangeFn);
+  vi.mocked(getDecryptedCredential).mockClear();
+}
+
+/** An exchange function whose fresh token expires ten minutes after t0. */
+function exchangeResolving(t0: number, accessToken: string, refreshToken: string) {
+  return vi.fn().mockResolvedValue({ accessToken, expiresAt: t0 + 10 * 60 * 1000, refreshToken });
+}
+
 describe('getFreshAccessToken', () => {
   it('calls exchangeFn and persists the new token via rotateCredential when the stored token is expired', async () => {
     const connectionId = 'expired-conn';
@@ -235,8 +246,7 @@ describe('getFreshAccessToken', () => {
       );
       const exchangeFn = vi.fn();
 
-      await getFreshAccessToken(TENANT_ID, connectionId, exchangeFn); // populates cache at t0
-      vi.mocked(getDecryptedCredential).mockClear();
+      await cacheThenForgetReads(connectionId, exchangeFn); // caches at t0
 
       // Just under the 60_000ms TTL -- must still be served from cache.
       vi.setSystemTime(t0 + 59_999);
@@ -272,14 +282,9 @@ describe('getFreshAccessToken', () => {
       // re-decrypted token is itself within the buffer too, so it falls
       // through all the way to a real refresh. exchangeFn needs a
       // resolved value so that path doesn't crash.
-      const exchangeFn = vi.fn().mockResolvedValue({
-        accessToken: 're-decrypted-refresh-token',
-        expiresAt: t0 + 10 * 60 * 1000,
-        refreshToken: 'r2',
-      });
+      const exchangeFn = exchangeResolving(t0, 're-decrypted-refresh-token', 'r2');
 
-      await getFreshAccessToken(TENANT_ID, connectionId, exchangeFn); // caches at t0
-      vi.mocked(getDecryptedCredential).mockClear();
+      await cacheThenForgetReads(connectionId, exchangeFn); // caches at t0
 
       // At now = t0+29_999: expiresAt(90_000) > now+buffer(89_999) -- true,
       // still fresh enough to serve from cache.
@@ -310,14 +315,9 @@ describe('getFreshAccessToken', () => {
       vi.mocked(getDecryptedCredential).mockReturnValue(
         freshCredential({ expiresAt: t0 + 90_000 }),
       );
-      const exchangeFn = vi.fn().mockResolvedValue({
-        accessToken: 're-decrypted-refresh-token-2',
-        expiresAt: t0 + 10 * 60 * 1000,
-        refreshToken: 'r3',
-      });
+      const exchangeFn = exchangeResolving(t0, 're-decrypted-refresh-token-2', 'r3');
 
-      await getFreshAccessToken(TENANT_ID, connectionId, exchangeFn); // caches at t0
-      vi.mocked(getDecryptedCredential).mockClear();
+      await cacheThenForgetReads(connectionId, exchangeFn); // caches at t0
 
       // now = t0+40_000: expiresAt(90_000) is only 50_000ms away -- inside
       // the 60_000ms buffer, so this must be treated as a cache miss.

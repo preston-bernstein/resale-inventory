@@ -1,22 +1,23 @@
 import {
-  buildSessionHooks,
   fillClothingFields,
-  type SessionHooks,
   type PlaywrightPageLike,
 } from '@/lib/connectors/playwrightSession';
 import {
   asPage,
   buildPlaywrightConnector,
   pacedGuards,
+  LISTING_FORM_SELECTORS,
+  LISTING_CLOTHING_SELECTORS,
+  sellFormAction,
+  sessionHooksFor,
+  suspensionClassifier,
   type PlaywrightSite,
 } from '@/lib/connectors/playwrightConnector';
 import type { ClothingDetails, ElectronicsDetails } from '@/lib/types';
 import type {
   Connector,
   ListingInput,
-  CreateListingResult,
 } from '@/lib/connectors/types';
-import { buildListingDescription, formatPriceDollars } from '@/lib/connectors/listingContent';
 
 // Grailed connector. It drives Grailed through the shared Playwright module;
 // see playwrightConnector.ts for the 5 Connector methods, the guards and the
@@ -93,36 +94,7 @@ const GRAILED_SUSPENSION_PATTERNS: RegExp[] = [
   /violat(?:ed|ion)s?\s+of\s+(?:our|grailed'?s)\s+(?:terms|polic)/i,
 ];
 
-/**
- * Returns a short, non-secret classification reason if `pageContent`
- * matches a known Grailed suspension/ban/under-review banner, or null
- * otherwise -- including for ambiguous/transient content (a timeout page,
- * a generic error, empty content), which must NEVER be classified as a
- * suspension.
- */
-export function classifyGrailedSuspension(pageContent: string): string | null {
-  if (!pageContent) {
-    return null;
-  }
-  const match = GRAILED_SUSPENSION_PATTERNS.find((pattern) => pattern.test(pageContent));
-  return match ? `grailed account restriction detected (matched pattern: ${match.source})` : null;
-}
-
-/**
- * Builds the SessionHooks passed to every withSession/validateSessionReadOnly
- * call this file makes -- delegates the actual validateSession/performLogin
- * composition (and the suspension check riding along with validateSession)
- * to playwrightSession.ts#buildSessionHooks, shared by every Playwright-
- * driven connector; only isAuthenticatedGrailedSession/performGrailedLogin/
- * classifyGrailedSuspension are Grailed-specific.
- */
-function buildGrailedSessionHooks(tenantId: string, connectionId: string): SessionHooks {
-  return buildSessionHooks(tenantId, connectionId, {
-    isAuthenticated: isAuthenticatedGrailedSession,
-    performLogin: performGrailedLogin,
-    classifySuspension: classifyGrailedSuspension,
-  });
-}
+export const classifyGrailedSuspension = suspensionClassifier('grailed', GRAILED_SUSPENSION_PATTERNS);
 
 // ---------------------------------------------------------------------------
 // Listing content helpers
@@ -177,11 +149,7 @@ async function fillElectronicsFields(page: PlaywrightPageLike, details: Electron
  */
 async function fillCategoryFields(page: PlaywrightPageLike, input: ListingInput): Promise<void> {
   if (input.category === 'clothing') {
-    await fillClothingFields(page, input.details as ClothingDetails, {
-      brand: '[data-testid="listing-brand-input"]',
-      size: '[data-testid="listing-size-input"]',
-      color: '[data-testid="listing-color-input"]',
-    });
+    await fillClothingFields(page, input.details as ClothingDetails, LISTING_CLOTHING_SELECTORS);
     return;
   }
   if (input.category === 'electronics') {
@@ -212,47 +180,25 @@ function listingEditPageUrl(externalListingId: string): string {
 // Connector methods
 // ---------------------------------------------------------------------------
 
-async function createListingAction(page: PlaywrightPageLike, input: ListingInput): Promise<CreateListingResult> {
-  // Navigate to Grailed's "Sell"/create-listing form -- the only page this
-  // action ever visits besides the post-submit confirmation redirect; it
-  // never enumerates the seller's full listing index as a side effect.
-  await page.goto(`${GRAILED_BASE_URL}/sell`);
-
-  // Fill listing fields using VALUE-based locators only -- title/
-  // description/price values are passed as fill() arguments, never
-  // interpolated into a selector string.
-  await page.fill('[data-testid="listing-title-input"]', input.title);
-  await page.fill('[data-testid="listing-description-input"]', buildListingDescription(input));
-  await page.fill('[data-testid="listing-price-input"]', formatPriceDollars(input.priceCents));
-
-  // Category-specific fields (size/brand/color for clothing).
-  await fillCategoryFields(page, input);
-
-  // Submit.
-  await page.click('[data-testid="list-item-submit-button"]');
-  await page.waitForURL(/\/listings\//).catch(() => undefined);
-
-  // Extract the new listing id from the resulting URL. Falls back to this
-  // app's own itemId only if the URL couldn't be parsed -- a best-effort
-  // safety net, not the expected path.
-  const externalListingId = extractListingIdFromUrl(page.url()) ?? input.itemId;
-
-  return { externalListingId };
-}
+const createListingAction = sellFormAction({
+  createUrl: `${GRAILED_BASE_URL}/sell`,
+  inputPrefix: 'listing',
+  fillDetails: fillCategoryFields,
+  submitButton: '[data-testid="list-item-submit-button"]',
+  createdUrl: /\/listings\//,
+  extractListingId: extractListingIdFromUrl,
+});
 
 const SITE: PlaywrightSite = {
   platform: 'grailed',
-  buildHooks: buildGrailedSessionHooks,
+  buildHooks: sessionHooksFor({
+    isAuthenticated: isAuthenticatedGrailedSession,
+    performLogin: performGrailedLogin,
+    classifySuspension: classifyGrailedSuspension,
+  }),
   detailPageUrl: listingPageUrl,
   editPageUrl: listingEditPageUrl,
-  selectors: {
-    notFound: '[data-testid="listing-not-found"]',
-    titleInput: '[data-testid="listing-title-input"]',
-    priceInput: '[data-testid="listing-price-input"]',
-    saveButton: '[data-testid="listing-save-button"]',
-    markSoldButton: '[data-testid="listing-mark-as-sold-button"]',
-    delistButton: '[data-testid="listing-delist-button"]',
-  },
+  selectors: LISTING_FORM_SELECTORS,
 };
 
 /**

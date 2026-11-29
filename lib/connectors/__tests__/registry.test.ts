@@ -1,26 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { Mock } from 'vitest';
-import type { BookCondition } from '@/lib/constants';
+// Registers the gate mocks: must come before the registry import. They let the
+// tests below flip the gate to "blocked", proving getConnector() returns the
+// gated connector, and inspect the platform string each entry records.
+import {
+  fakeConnector,
+  makeListingInput,
+  mockAssertCanAutomate,
+  mockRecordListingCreated,
+} from './gateMocks';
 import { SUPPORTED_PLATFORMS } from '@/lib/constants';
-import type { Connector, ListingInput } from '@/lib/connectors/types';
 import { ConnectorGatingError, UnsupportedPlatformError } from '@/lib/connectors/types';
-
-// lib/automationGate.ts and lib/connectors/itemPlatformsWrite.ts both hit the
-// real DB (better-sqlite3) -- mocked here so assertion 4 below can
-// deterministically flip the gate to "blocked" and prove getConnector() hands
-// back the GATED connector (gate.ts#buildConnector output), not a raw
-// unwrapped platform connector, and so the platform-identity assertions
-// below can inspect exactly what string each registry entry threads through
-// to recordListingCreated. Every other assertion in this file never calls a
-// mutating method, so it doesn't strictly need these mocks -- they're set up
-// unconditionally (rather than per-test) purely so vi.mock's hoisting
-// requirement (must precede the registry import) is satisfied.
-vi.mock('@/lib/automationGate', () => ({
-  assertCanAutomate: vi.fn(),
-}));
-vi.mock('@/lib/connectors/itemPlatformsWrite', () => ({
-  recordListingCreated: vi.fn(),
-}));
+import { captureThrown } from './captureThrown';
 
 // Each real platform connector module (ebay.ts, etsy.ts, ...) does real
 // network/browser work in createListing. registry.ts's only job is to wire
@@ -33,75 +23,40 @@ vi.mock('@/lib/connectors/itemPlatformsWrite', () => ({
 // the tests below drive createListing() through the real registry + real
 // gate.ts wiring and observe exactly which platform string comes out the
 // other end.
-function fakeConnector(): Connector {
-  return {
-    createListing: vi.fn().mockResolvedValue({ externalListingId: 'ext-fake' }),
-    updateListing: vi.fn().mockResolvedValue({ ok: true }),
-    markSold: vi.fn().mockResolvedValue({ ok: true }),
-    delist: vi.fn().mockResolvedValue({ ok: true }),
-    checkConnectionHealth: vi.fn().mockResolvedValue({ healthy: true }),
-  };
-}
+vi.mock('@/lib/connectors/ebay', () => ({ ebayConnector: fakeConnector('ext-fake') }));
+vi.mock('@/lib/connectors/etsy', () => ({ etsyConnector: fakeConnector('ext-fake') }));
+vi.mock('@/lib/connectors/amazon', () => ({ amazonConnector: fakeConnector('ext-fake') }));
+vi.mock('@/lib/connectors/poshmark', () => ({ poshmarkConnector: fakeConnector('ext-fake') }));
+vi.mock('@/lib/connectors/depop', () => ({ depopConnector: fakeConnector('ext-fake') }));
+vi.mock('@/lib/connectors/mercari', () => ({ mercariConnector: fakeConnector('ext-fake') }));
+vi.mock('@/lib/connectors/vinted', () => ({ vintedConnector: fakeConnector('ext-fake') }));
+vi.mock('@/lib/connectors/grailed', () => ({ grailedConnector: fakeConnector('ext-fake') }));
+vi.mock('@/lib/connectors/swappa', () => ({ swappaConnector: fakeConnector('ext-fake') }));
 
-vi.mock('@/lib/connectors/ebay', () => ({ ebayConnector: fakeConnector() }));
-vi.mock('@/lib/connectors/etsy', () => ({ etsyConnector: fakeConnector() }));
-vi.mock('@/lib/connectors/amazon', () => ({ amazonConnector: fakeConnector() }));
-vi.mock('@/lib/connectors/poshmark', () => ({ poshmarkConnector: fakeConnector() }));
-vi.mock('@/lib/connectors/depop', () => ({ depopConnector: fakeConnector() }));
-vi.mock('@/lib/connectors/mercari', () => ({ mercariConnector: fakeConnector() }));
-vi.mock('@/lib/connectors/vinted', () => ({ vintedConnector: fakeConnector() }));
-vi.mock('@/lib/connectors/grailed', () => ({ grailedConnector: fakeConnector() }));
-vi.mock('@/lib/connectors/swappa', () => ({ swappaConnector: fakeConnector() }));
-
-import { assertCanAutomate } from '@/lib/automationGate';
-import { recordListingCreated } from '@/lib/connectors/itemPlatformsWrite';
 import { getConnector } from '@/lib/connectors/registry';
-
-const mockAssertCanAutomate = assertCanAutomate as unknown as Mock;
-const mockRecordListingCreated = recordListingCreated as unknown as Mock;
-
-function makeListingInput(overrides: Partial<ListingInput> = {}): ListingInput {
-  return {
-    itemId: 'item-1',
-    tenantId: 'tenant-1',
-    connectionId: 'conn-1',
-    title: 'Test Book',
-    priceCents: 1000,
-    category: 'book',
-    details: {
-      isbn: '9780000000000',
-      author: 'Test Author',
-      publisher: null,
-      condition: 'Good' as BookCondition,
-    },
-    photos: [],
-    ...overrides,
-  };
-}
 
 beforeEach(() => {
   vi.clearAllMocks();
   mockAssertCanAutomate.mockReturnValue({ ok: true });
 });
 
+function expectAllConnectorMethods(connector: ReturnType<typeof getConnector>) {
+  expect(typeof connector.createListing).toBe('function');
+  expect(typeof connector.updateListing).toBe('function');
+  expect(typeof connector.markSold).toBe('function');
+  expect(typeof connector.delist).toBe('function');
+  expect(typeof connector.checkConnectionHealth).toBe('function');
+}
+
 describe('registry#getConnector', () => {
   it('returns an object with all 5 Connector methods for a valid platform', () => {
     const connector = getConnector('ebay');
 
-    expect(typeof connector.createListing).toBe('function');
-    expect(typeof connector.updateListing).toBe('function');
-    expect(typeof connector.markSold).toBe('function');
-    expect(typeof connector.delist).toBe('function');
-    expect(typeof connector.checkConnectionHealth).toBe('function');
+    expectAllConnectorMethods(connector);
   });
 
-  it('throws UnsupportedPlatformError for an unknown platform string', () => {
-    let caught: unknown;
-    try {
-      getConnector('invalid_platform_xyz');
-    } catch (err) {
-      caught = err;
-    }
+  it('throws UnsupportedPlatformError for an unknown platform string', async () => {
+    const caught = await captureThrown(() => getConnector('invalid_platform_xyz'));
 
     expect(caught).toBeInstanceOf(UnsupportedPlatformError);
     expect((caught as UnsupportedPlatformError).message).toBe(
@@ -118,13 +73,8 @@ describe('registry#getConnector', () => {
   // resolve to "unsupported" for the guard to be doing real work.
   it.each(['', 'Ebay', 'ebay ', ' ebay', 'ebayy', 'eba', 'EBAY', 'null', 'undefined'])(
     'throws UnsupportedPlatformError for garbage input %j',
-    (garbage) => {
-      let caught: unknown;
-      try {
-        getConnector(garbage);
-      } catch (err) {
-        caught = err;
-      }
+    async (garbage) => {
+      const caught = await captureThrown(() => getConnector(garbage));
 
       expect(caught).toBeInstanceOf(UnsupportedPlatformError);
       expect((caught as UnsupportedPlatformError).message).toBe(`Unsupported platform: ${garbage}`);
@@ -138,11 +88,7 @@ describe('registry#getConnector', () => {
       const connector = getConnector(platform);
 
       expect(connector).toBeDefined();
-      expect(typeof connector.createListing).toBe('function');
-      expect(typeof connector.updateListing).toBe('function');
-      expect(typeof connector.markSold).toBe('function');
-      expect(typeof connector.delist).toBe('function');
-      expect(typeof connector.checkConnectionHealth).toBe('function');
+      expectAllConnectorMethods(connector);
     }
   });
 
@@ -151,12 +97,7 @@ describe('registry#getConnector', () => {
 
     const connector = getConnector('ebay');
 
-    let caught: unknown;
-    try {
-      await connector.updateListing('ext-1', 'tenant-1', 'conn-1', { title: 'New Title' });
-    } catch (err) {
-      caught = err;
-    }
+    const caught = await captureThrown(() => connector.updateListing('ext-1', 'tenant-1', 'conn-1', { title: 'New Title' }));
 
     expect(caught).toBeInstanceOf(ConnectorGatingError);
     expect((caught as ConnectorGatingError).kind).toBe('missing_consent');

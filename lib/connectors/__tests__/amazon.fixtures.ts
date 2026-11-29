@@ -1,7 +1,11 @@
-import { vi, beforeEach, afterEach } from 'vitest';
+import { vi, expect, beforeEach, afterEach } from 'vitest';
 import { apiFetch } from '../apiFetch';
 import { recordSuspensionSignal } from '@/lib/connections';
 import type { ListingInput } from '../types';
+import { respond } from './apiResponses';
+import { checkConnectionHealth, createListing } from '../amazon';
+import { ConnectorPlatformError } from '../types';
+import { buildElectronicsInput } from './playwrightListingBuilders';
 
 // amazon.ts's transport dependency is apiFetch and its suspension-signal
 // dependency is lib/connections.ts's recordSuspensionSignal -- both mocked
@@ -25,7 +29,7 @@ export const CLIENT_SECRET_VAR = 'AMAZON_LWA_CLIENT_SECRET';
 
 export const REFRESH_TOKEN_VAR = 'AMAZON_SP_API_REFRESH_TOKEN';
 
-export const AMAZON_ENV_VARS = [CLIENT_ID_VAR, CLIENT_SECRET_VAR, REFRESH_TOKEN_VAR] as const;
+const AMAZON_ENV_VARS = [CLIENT_ID_VAR, CLIENT_SECRET_VAR, REFRESH_TOKEN_VAR] as const;
 
 export const TEST_CLIENT_ID = 'amzn1.application-oa2-client.test-client-id';
 
@@ -55,27 +59,7 @@ export function buildListingInput(overrides: Partial<ListingInput> = {}): Listin
 }
 
 export function buildElectronicsListingInput(): ListingInput {
-  return {
-    itemId: 'item-elec-456',
-    tenantId: 'tenant-abc',
-    connectionId: 'connection-xyz',
-    title: 'Test MacBook Pro',
-    priceCents: 150000,
-    category: 'electronics',
-    details: {
-      device_type: 'laptop',
-      brand: 'Apple',
-      model: 'MacBook Pro',
-      processor: 'M2',
-      ram_gb: 16,
-      storage_gb: 512,
-      screen_size_in: 14,
-      battery_health_pct: 92,
-      battery_cycle_count: 50,
-      condition: 'Excellent',
-    },
-    photos: [],
-  };
+  return { ...buildElectronicsInput('connection-xyz', 'item-elec-456'), tenantId: 'tenant-abc' };
 }
 
 export function mockSuccessfulLwaExchange() {
@@ -91,7 +75,13 @@ export function mockSuccessfulLwaExchange() {
   });
 }
 
-export const originalEnv: Record<string, string | undefined> = {};
+/** Queues a good LWA exchange, then one SP-API response. */
+export function respondSp(status: number, body: unknown): void {
+  mockSuccessfulLwaExchange();
+  respond(status, body);
+}
+
+const originalEnv: Record<string, string | undefined> = {};
 
 beforeEach(() => {
   for (const v of AMAZON_ENV_VARS) {
@@ -127,18 +117,16 @@ export const beforeEachAmazonInertNot = () => {
 // required attribute, or corrupts the price/description shape would
 // slip past a toMatchObject() partial check but not this.
 export function expectedBookCreateBody(input: ListingInput) {
+  const tagged = (value: string) => [{ value, marketplace_id: DEFAULT_MARKETPLACE_ID }];
   return {
     productType: 'BOOKS',
     requirements: 'LISTING',
     attributes: {
-      item_name: [{ value: input.title, marketplace_id: DEFAULT_MARKETPLACE_ID }],
-      product_description: [
-        {
-          value: 'By F. Scott Fitzgerald\nPublisher: Scribner\nISBN: 9780743273565\nCondition: Good',
-          marketplace_id: DEFAULT_MARKETPLACE_ID,
-        },
-      ],
-      condition_type: [{ value: 'used_good', marketplace_id: DEFAULT_MARKETPLACE_ID }],
+      item_name: tagged(input.title),
+      product_description: tagged(
+        'By F. Scott Fitzgerald\nPublisher: Scribner\nISBN: 9780743273565\nCondition: Good',
+      ),
+      condition_type: tagged('used_good'),
       purchasable_offer: [
         {
           marketplace_id: DEFAULT_MARKETPLACE_ID,
@@ -161,3 +149,28 @@ export const beforeEachAmazonConfigured = () => {
   process.env[CLIENT_SECRET_VAR] = TEST_CLIENT_SECRET;
   process.env[REFRESH_TOKEN_VAR] = TEST_REFRESH_TOKEN;
 };
+
+export async function expectUnhealthy() {
+  await expect(checkConnectionHealth('tenant-abc', 'connection-xyz')).resolves.toMatchObject({
+    healthy: false,
+  });
+}
+
+export async function expectCreateRejectedUnflagged() {
+  await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
+  expect(recordSuspensionSignal).not.toHaveBeenCalled();
+}
+
+/** `call` rejects with a platform error whose message never carries the access token. */
+export async function expectScrubbedFailure(call: Promise<unknown>) {
+  const err = await call.catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(ConnectorPlatformError);
+  expect((err as ConnectorPlatformError).message).not.toContain(TEST_ACCESS_TOKEN);
+}
+
+/** A 403 SP-API failure whose body echoes the access token back. */
+export function respondTokenEcho() {
+  respondSp(403, {
+    errors: [{ code: 'Unauthorized', message: `token ${TEST_ACCESS_TOKEN} -- account terminated` }],
+  });
+}

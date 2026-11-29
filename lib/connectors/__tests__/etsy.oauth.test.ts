@@ -28,6 +28,7 @@ import { getDecryptedCredential, rotateCredential } from '@/lib/connections';
 import { apiFetch } from '../apiFetch';
 import { createListing } from '../etsy';
 import { ConnectorPlatformError } from '../types';
+import { respondAlways } from './apiResponses';
 
 const TENANT_ID = 'tenant-1';
 const ETSY_TOKEN_URL = 'https://api.etsy.com/v3/public/oauth/token';
@@ -97,6 +98,12 @@ function mockExchangeThenCreate() {
   });
 }
 
+/** Creates a listing on a connection whose stored token has expired; resolves to the rejection. */
+function createWithExpiredCredential(connectionId: string) {
+  vi.mocked(getDecryptedCredential).mockReturnValue(expiredStoredCredential());
+  return createListing(baseInput({ connectionId })).catch((e: unknown) => e);
+}
+
 describe('etsyExchangeFn (driven indirectly via an expired stored credential)', () => {
   it('exchanges the stored refresh token against the real Etsy token endpoint, then uses the freshly exchanged access token for the listing call', async () => {
     // Unique connectionId per test: apiCredential.ts's in-memory tokenCache
@@ -145,16 +152,9 @@ describe('etsyExchangeFn (driven indirectly via an expired stored credential)', 
 
 describe('etsyExchangeFn (driven indirectly via an expired stored credential)', () => {
   it('throws (never silently proceeds with no token) when the token-refresh HTTP call itself fails', async () => {
-    const connectionId = 'expired-conn-2';
-    vi.mocked(getDecryptedCredential).mockReturnValue(expiredStoredCredential());
+    respondAlways(400, { error: 'invalid_grant' });
 
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 400,
-      ok: false,
-      body: { error: 'invalid_grant' },
-    });
-
-    const err = await createListing(baseInput({ connectionId })).catch((e: unknown) => e);
+    const err = await createWithExpiredCredential('expired-conn-2');
 
     expect(err).toBeInstanceOf(ConnectorPlatformError);
     expect((err as ConnectorPlatformError).platform).toBe('etsy');
@@ -166,16 +166,9 @@ describe('etsyExchangeFn (driven indirectly via an expired stored credential)', 
   });
 
   it('scrubs the api key/shared secret out of the thrown message on a failed token-refresh call', async () => {
-    const connectionId = 'expired-conn-2b';
-    vi.mocked(getDecryptedCredential).mockReturnValue(expiredStoredCredential());
+    respondAlways(400, { error: `invalid_grant, secret was ${ETSY_SHARED_SECRET}` });
 
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 400,
-      ok: false,
-      body: { error: `invalid_grant, secret was ${ETSY_SHARED_SECRET}` },
-    });
-
-    const err = await createListing(baseInput({ connectionId })).catch((e: unknown) => e);
+    const err = await createWithExpiredCredential('expired-conn-2b');
 
     expect(err).toBeInstanceOf(ConnectorPlatformError);
     expect((err as ConnectorPlatformError).message).not.toContain(ETSY_SHARED_SECRET);
@@ -184,16 +177,9 @@ describe('etsyExchangeFn (driven indirectly via an expired stored credential)', 
 
 describe('etsyExchangeFn (driven indirectly via an expired stored credential)', () => {
   it('throws oauth_bad_response (a different code path than getFreshAccessToken\'s stored-credential shape check) when the exchange call succeeds but the response is missing access_token', async () => {
-    const connectionId = 'expired-conn-3';
-    vi.mocked(getDecryptedCredential).mockReturnValue(expiredStoredCredential());
+    respondAlways(200, { expires_in: 3600, token_type: 'Bearer' });
 
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 200,
-      ok: true,
-      body: { expires_in: 3600, token_type: 'Bearer' },
-    });
-
-    const err = await createListing(baseInput({ connectionId })).catch((e: unknown) => e);
+    const err = await createWithExpiredCredential('expired-conn-3');
 
     expect(err).toBeInstanceOf(ConnectorPlatformError);
     expect((err as ConnectorPlatformError).platform).toBe('etsy');
@@ -203,16 +189,9 @@ describe('etsyExchangeFn (driven indirectly via an expired stored credential)', 
   });
 
   it('throws oauth_bad_response when the exchange call succeeds but expires_in is not a number', async () => {
-    const connectionId = 'expired-conn-4';
-    vi.mocked(getDecryptedCredential).mockReturnValue(expiredStoredCredential());
+    respondAlways(200, { access_token: 'tok', expires_in: '3600', token_type: 'Bearer' });
 
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 200,
-      ok: true,
-      body: { access_token: 'tok', expires_in: '3600', token_type: 'Bearer' },
-    });
-
-    const err = await createListing(baseInput({ connectionId })).catch((e: unknown) => e);
+    const err = await createWithExpiredCredential('expired-conn-4');
 
     expect(err).toBeInstanceOf(ConnectorPlatformError);
     expect((err as ConnectorPlatformError).code).toBe('oauth_bad_response');

@@ -23,6 +23,8 @@ export interface ItemFilters {
   status: string;
 }
 
+const FILTER_SELECT_CLASS = 'border border-gray-300 dark:border-gray-700 rounded px-3 py-1.5 text-sm dark:bg-gray-800 dark:text-gray-100';
+
 const DEFAULT_FILTERS: ItemFilters = { q: '', category: '', condition: '', status: '' };
 
 interface ItemSearchProps {
@@ -55,7 +57,7 @@ function StatusSelect({ value, onChange }: { value: string; onChange: (value: st
     <select
       value={value}
       onChange={e => onChange(e.target.value)}
-      className="border border-gray-300 dark:border-gray-700 rounded px-3 py-1.5 text-sm dark:bg-gray-800 dark:text-gray-100"
+      className={FILTER_SELECT_CLASS}
     >
       <option value="">All Statuses</option>
       {STATUSES.map(s => (
@@ -65,7 +67,8 @@ function StatusSelect({ value, onChange }: { value: string; onChange: (value: st
   );
 }
 
-export default function ItemSearch({ filters, onChange }: ItemSearchProps) {
+/** Local state for the search box, pushed upstream after a pause in typing. */
+function useDebouncedQuery(filters: ItemFilters, onChange: (filters: ItemFilters) => void) {
   // Local state for the text input so keystrokes render instantly, while
   // the upstream onChange (which drives an API fetch) is debounced —
   // otherwise every keystroke would trigger its own request.
@@ -85,6 +88,27 @@ export default function ItemSearch({ filters, onChange }: ItemSearchProps) {
     }, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [qInput, filters, onChange]);
+
+  return [qInput, setQInput] as const;
+}
+
+function CategorySelect({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  return (
+    <select
+      value={value}
+      onChange={e => onChange(e.target.value)}
+      className={FILTER_SELECT_CLASS}
+    >
+      <option value="">All Categories</option>
+      {CATEGORIES.map(c => (
+        <option key={c} value={c}>{CATEGORY_LABELS[c]}</option>
+      ))}
+    </select>
+  );
+}
+
+export default function ItemSearch({ filters, onChange }: ItemSearchProps) {
+  const [qInput, setQInput] = useDebouncedQuery(filters, onChange);
 
   function update(patch: Partial<ItemFilters>) {
     onChange({ ...filters, ...patch });
@@ -111,16 +135,7 @@ export default function ItemSearch({ filters, onChange }: ItemSearchProps) {
         onChange={e => setQInput(e.target.value)}
         className="border border-gray-300 dark:border-gray-700 rounded px-3 py-1.5 text-sm flex-1 min-w-48 dark:bg-gray-800 dark:text-gray-100 dark:placeholder-gray-500"
       />
-      <select
-        value={filters.category}
-        onChange={e => handleCategoryChange(e.target.value)}
-        className="border border-gray-300 dark:border-gray-700 rounded px-3 py-1.5 text-sm dark:bg-gray-800 dark:text-gray-100"
-      >
-        <option value="">All Categories</option>
-        {CATEGORIES.map(c => (
-          <option key={c} value={c}>{CATEGORY_LABELS[c]}</option>
-        ))}
-      </select>
+      <CategorySelect value={filters.category} onChange={handleCategoryChange} />
       <ConditionSelect filters={filters} onChange={value => update({ condition: value })} />
       <StatusSelect value={filters.status} onChange={value => update({ status: value })} />
       <button

@@ -4,6 +4,7 @@ import { GET } from '@/app/api/isbn/[isbn]/route';
 import { POST } from '@/app/api/items/route';
 import * as isbnLib from '@/lib/isbn';
 import { createTestTenant } from '../tenantFixtures';
+import { expectJsonBody } from './routeAssertions';
 
 // The route is a thin wrapper around lib/isbn.ts's lookupISBN(), which does a
 // real outbound fetch to Open Library. We stub global fetch so these tests
@@ -30,6 +31,15 @@ function openLibraryResponse(body: unknown, init?: ResponseInit): Response {
   });
 }
 
+function getIsbn(isbn = '9780593099322') {
+  return GET(isbnReq(isbn), params(isbn));
+}
+
+/** Stub fetch so the provider answers with `payload` as JSON. */
+function stubProvider(payload: unknown) {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(openLibraryResponse(payload)));
+}
+
 function setupGETApiIsbnIsbn() {
   beforeEach(() => {
     currentTenant = createTestTenant();
@@ -43,9 +53,8 @@ describe('GET /api/isbn/[isbn] › malformed ISBNs', () => {
   setupGETApiIsbnIsbn();
 
   it('returns 400 for a malformed ISBN (too short)', async () => {
-    const res = await GET(isbnReq('123'), params('123'));
-    expect(res.status).toBe(400);
-    const data = await res.json();
+    const res = await getIsbn('123');
+    const data = await expectJsonBody(res, 400);
     expect(data.error).toBe('Invalid ISBN format.');
   });
 });
@@ -54,20 +63,20 @@ describe('GET /api/isbn/[isbn] › malformed ISBNs', () => {
   setupGETApiIsbnIsbn();
 
   it('returns 400 for a malformed ISBN (letters in a 13-digit slot)', async () => {
-    const res = await GET(isbnReq('abcdefghijklm'), params('abcdefghijklm'));
+    const res = await getIsbn('abcdefghijklm');
     expect(res.status).toBe(400);
   });
 
   it('does not call lookupISBN when the format check fails', async () => {
     const spy = vi.spyOn(isbnLib, 'lookupISBN');
-    const res = await GET(isbnReq('123'), params('123'));
+    const res = await getIsbn('123');
     expect(res.status).toBe(400);
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
   });
 
   it('rejects a 2-character string (regex must require the full 10/13-char length, not just 1 digit)', async () => {
-    const res = await GET(isbnReq('5X'), params('5X'));
+    const res = await getIsbn('5X');
     expect(res.status).toBe(400);
   });
 });
@@ -84,7 +93,7 @@ describe('GET /api/isbn/[isbn] › ISBN anchoring', () => {
   // assertion on the route's pre-check actually observes the mutation.
   it('rejects a valid ISBN-10 body followed by a trailing character (regex must anchor at the end)', async () => {
     const spy = vi.spyOn(isbnLib, 'lookupISBN');
-    const res = await GET(isbnReq('0306406152X'), params('0306406152X'));
+    const res = await getIsbn('0306406152X');
     expect(res.status).toBe(400);
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
@@ -92,7 +101,7 @@ describe('GET /api/isbn/[isbn] › ISBN anchoring', () => {
 
   it('rejects a valid ISBN-10 suffix preceded by non-digit characters (regex must anchor at the start)', async () => {
     const spy = vi.spyOn(isbnLib, 'lookupISBN');
-    const res = await GET(isbnReq('ZZ0306406152'), params('ZZ0306406152'));
+    const res = await getIsbn('ZZ0306406152');
     expect(res.status).toBe(400);
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
@@ -125,27 +134,25 @@ describe('GET /api/isbn/[isbn] › accepted formats', () => {
   setupGETApiIsbnIsbn();
 
   it('accepts a bare 10-digit ISBN-10 ending in a digit and proceeds to lookup', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(openLibraryResponse({})));
-    const res = await GET(isbnReq('0306406152'), params('0306406152'));
+    stubProvider({});
+    const res = await getIsbn('0306406152');
     expect(res.status).toBe(404); // valid format → reaches the provider, which has no record
   });
 
   it('accepts a bare 10-digit ISBN-10 ending in X and proceeds to lookup', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(openLibraryResponse({})));
-    const res = await GET(isbnReq('019853453X'), params('019853453X'));
+    stubProvider({});
+    const res = await getIsbn('019853453X');
     expect(res.status).toBe(404);
   });
 
   it('strips hyphens/spaces before validating format', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
-      openLibraryResponse({
+    stubProvider({
         'ISBN:9780306406157': {
           title: 'Zen and the Art of Motorcycle Maintenance',
           authors: [{ name: 'Robert M. Pirsig' }],
           publishers: [{ name: 'Morrow' }],
         },
-      }),
-    ));
+      });
     const res = await GET(
       isbnReq('978-0-306-40615-7'),
       params('978-0-306-40615-7'),
@@ -158,18 +165,15 @@ describe('GET /api/isbn/[isbn] › found records', () => {
   setupGETApiIsbnIsbn();
 
   it('returns 200 with title/author/publisher on a found ISBN', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
-      openLibraryResponse({
+    stubProvider({
         'ISBN:9780593099322': {
           title: 'Project Hail Mary',
           authors: [{ name: 'Andy Weir' }],
           publishers: [{ name: 'Ballantine' }],
         },
-      }),
-    ));
-    const res = await GET(isbnReq('9780593099322'), params('9780593099322'));
-    expect(res.status).toBe(200);
-    const data = await res.json();
+      });
+    const res = await getIsbn();
+    const data = await expectJsonBody(res, 200);
     expect(data).toEqual({
       title: 'Project Hail Mary',
       author: 'Andy Weir',
@@ -182,32 +186,25 @@ describe('GET /api/isbn/[isbn] › not found', () => {
   setupGETApiIsbnIsbn();
 
   it('returns 404 when the provider has no record for the ISBN', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(openLibraryResponse({})));
-    const res = await GET(isbnReq('9780593099322'), params('9780593099322'));
-    expect(res.status).toBe(404);
-    const data = await res.json();
+    stubProvider({});
+    const res = await getIsbn();
+    const data = await expectJsonBody(res, 404);
     expect(data.error).toBe('Not found');
   });
 
   it('returns 404 when the record has neither title nor author (treated as not found)', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
-      openLibraryResponse({ 'ISBN:9780593099322': {} }),
-    ));
-    const res = await GET(isbnReq('9780593099322'), params('9780593099322'));
-    expect(res.status).toBe(404);
-    const data = await res.json();
+    stubProvider({ 'ISBN:9780593099322': {} });
+    const res = await getIsbn();
+    const data = await expectJsonBody(res, 404);
     expect(data).toEqual({ error: 'Not found' });
   });
 
   it('returns 200 (not 404) when title is empty but author is present', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
-      openLibraryResponse({
+    stubProvider({
         'ISBN:9780593099322': { authors: [{ name: 'Some Author' }] },
-      }),
-    ));
-    const res = await GET(isbnReq('9780593099322'), params('9780593099322'));
-    expect(res.status).toBe(200);
-    const data = await res.json();
+      });
+    const res = await getIsbn();
+    const data = await expectJsonBody(res, 200);
     expect(data).toEqual({ title: '', author: 'Some Author', publisher: '' });
   });
 });
@@ -217,9 +214,8 @@ describe('GET /api/isbn/[isbn] › provider errors', () => {
 
   it('returns 503 when the provider is unreachable (network error)', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('fetch failed')));
-    const res = await GET(isbnReq('9780593099322'), params('9780593099322'));
-    expect(res.status).toBe(503);
-    const data = await res.json();
+    const res = await getIsbn();
+    const data = await expectJsonBody(res, 503);
     expect(data.error).toBe('Lookup unavailable. Enter details manually.');
   });
 
@@ -227,9 +223,8 @@ describe('GET /api/isbn/[isbn] › provider errors', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
       new Response('', { status: 500 }),
     ));
-    const res = await GET(isbnReq('9780593099322'), params('9780593099322'));
-    expect(res.status).toBe(503);
-    const data = await res.json();
+    const res = await getIsbn();
+    const data = await expectJsonBody(res, 503);
     expect(data.error).toBe('Lookup unavailable. Enter details manually.');
   });
 
@@ -237,19 +232,16 @@ describe('GET /api/isbn/[isbn] › provider errors', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
       new Response('not json', { status: 200 }),
     ));
-    const res = await GET(isbnReq('9780593099322'), params('9780593099322'));
+    const res = await getIsbn();
     expect(res.status).toBe(503);
   });
 
   it('fills in empty string fields when authors/publishers are missing', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
-      openLibraryResponse({
+    stubProvider({
         'ISBN:9780593099322': { title: 'Untitled Work' },
-      }),
-    ));
-    const res = await GET(isbnReq('9780593099322'), params('9780593099322'));
-    expect(res.status).toBe(200);
-    const data = await res.json();
+      });
+    const res = await getIsbn();
+    const data = await expectJsonBody(res, 200);
     expect(data).toEqual({ title: 'Untitled Work', author: '', publisher: '' });
   });
 });
@@ -294,7 +286,7 @@ describe('POST /api/items — ISBN checksum validation (book branch) › valid c
   setupPOSTApiItemsISBN();
 
   it('accepts valid ISBN-10 with correct checksum and proceeds to lookup', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(openLibraryResponse({})));
+    stubProvider({});
     const res = await POST(postReq(minimalBookBody('0306406152')));
     expect(res.status).not.toBe(422); // not a checksum-422
     // may be 201 (created), 404 (not found), or 409 (duplicate) from DB
@@ -302,14 +294,14 @@ describe('POST /api/items — ISBN checksum validation (book branch) › valid c
   });
 
   it('accepts valid ISBN-10 ending in X with correct checksum', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(openLibraryResponse({})));
+    stubProvider({});
     const res = await POST(postReq(minimalBookBody('043942089X')));
     expect(res.status).not.toBe(422); // not a checksum-422
     expect([201, 404, 409, 200]).toContain(res.status);
   });
 
   it('accepts valid ISBN-13 with correct checksum', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(openLibraryResponse({})));
+    stubProvider({});
     const res = await POST(postReq(minimalBookBody('9780439420891')));
     expect(res.status).not.toBe(422); // not a checksum-422
     expect([201, 404, 409, 200]).toContain(res.status);
@@ -321,24 +313,21 @@ describe('POST /api/items — ISBN checksum validation (book branch) › invalid
 
   it('rejects invalid-checksum ISBN-10 with 422 checksum error', async () => {
     const res = await POST(postReq(minimalBookBody('0306406156')));
-    expect(res.status).toBe(422);
-    const data = await res.json();
+    const data = await expectJsonBody(res, 422);
     expect(data.error).toBe('ISBN checksum invalid.');
     expect(data.fields).toEqual(['isbn']);
   });
 
   it('rejects invalid-checksum ISBN-13 with 422 checksum error', async () => {
     const res = await POST(postReq(minimalBookBody('9780306406158')));
-    expect(res.status).toBe(422);
-    const data = await res.json();
+    const data = await expectJsonBody(res, 422);
     expect(data.error).toBe('ISBN checksum invalid.');
     expect(data.fields).toEqual(['isbn']);
   });
 
   it('distinguishes checksum error from shape error (shape-invalid ISBN)', async () => {
     const res = await POST(postReq(minimalBookBody('123')));
-    expect(res.status).toBe(422);
-    const data = await res.json();
+    const data = await expectJsonBody(res, 422);
     expect(data.error).toBe('Invalid ISBN format.');
     expect(data.fields).toBeUndefined(); // shape error has no fields array
   });

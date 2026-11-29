@@ -14,12 +14,18 @@ import {
   buildListingInput,
   expectedBookCreateBody,
   mockSuccessfulLwaExchange,
+  respondSp,
+  expectCreateRejectedUnflagged,
+  expectScrubbedFailure,
 } from './amazon.fixtures';
 import { apiFetch } from '../apiFetch';
 import { recordSuspensionSignal } from '@/lib/connections';
 import { createListing, updateListing, markSold, delist, checkConnectionHealth } from '../amazon';
 import { AmazonNotConfiguredError, ConnectorPlatformError } from '../types';
 import type { ListingInput } from '../types';
+import { expectElectronicsText } from './electronicsAssertions';
+import { respond } from './apiResponses';
+import { captureThrown } from './captureThrown';
 
 describe('Amazon connector -- inert by default (not configured)', () => {
   beforeEach(beforeEachAmazonInertNot);
@@ -83,13 +89,7 @@ describe('Amazon connector -- inert by default (not configured)', () => {
     process.env[CLIENT_SECRET_VAR] = TEST_CLIENT_SECRET;
     delete process.env[REFRESH_TOKEN_VAR];
 
-    let thrown: unknown;
-    try {
-      await checkConnectionHealth('tenant-abc', 'connection-xyz');
-      expect.unreachable('checkConnectionHealth should have thrown');
-    } catch (err) {
-      thrown = err;
-    }
+    const thrown = await captureThrown(() => checkConnectionHealth('tenant-abc', 'connection-xyz'));
     expect(thrown).toBeInstanceOf(AmazonNotConfiguredError);
     expect((thrown as AmazonNotConfiguredError).missingVar).toBe(REFRESH_TOKEN_VAR);
     expect(apiFetch).not.toHaveBeenCalled();
@@ -129,12 +129,7 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
 
   describe('createListing', () => {
     it('exchanges an LWA token then PUTs the SP-API Listings Items endpoint, returning the SKU as externalListingId', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 200,
-        ok: true,
-        body: { sku: 'item-123', submissionId: 'abc-123' },
-      });
+      respondSp(200, { sku: 'item-123', submissionId: 'abc-123' });
 
       const input = buildListingInput();
       const result = await createListing(input);
@@ -173,12 +168,7 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
 
   describe('createListing', () => {
     it('maps category "clothing" to productType CLOTHING and builds the clothing description', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 200,
-        ok: true,
-        body: { sku: 'item-clothing', submissionId: 'abc-124' },
-      });
+      respondSp(200, { sku: 'item-clothing', submissionId: 'abc-124' });
 
       const input = buildListingInput({
         category: 'clothing',
@@ -208,12 +198,7 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
 
   describe('createListing', () => {
     it('maps category "electronics" to productType ELECTRONICS and includes electronics fields in the description', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 200,
-        ok: true,
-        body: { sku: 'item-elec-456', submissionId: 'abc-125' },
-      });
+      respondSp(200, { sku: 'item-elec-456', submissionId: 'abc-125' });
 
       const input = buildElectronicsListingInput();
       await createListing(input);
@@ -225,12 +210,7 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
       const productDescription = attrs.product_description as { value: string }[];
       // Description should include electronics fields and not book/clothing fields
       const description = productDescription[0].value;
-      expect(description).toContain('Apple');
-      expect(description).toContain('MacBook Pro');
-      expect(description).toContain('M2');
-      expect(description).toContain('Excellent');
-      expect(description).not.toContain('ISBN:');
-      expect(description).not.toContain('Size:');
+      expectElectronicsText(description);
     });
   });
 });
@@ -240,12 +220,7 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
 
   describe('createListing', () => {
     it('omits a missing optional book field from the description with no blank line left behind', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 200,
-        ok: true,
-        body: { sku: 'item-123' },
-      });
+      respondSp(200, { sku: 'item-123' });
 
       const input = buildListingInput({
         details: {
@@ -264,12 +239,7 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
     });
 
     it('divides priceCents by 100 (not multiplies) to build value_with_tax', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 200,
-        ok: true,
-        body: { sku: 'item-123' },
-      });
+      respondSp(200, { sku: 'item-123' });
 
       await createListing(buildListingInput({ priceCents: 4250 }));
 
@@ -286,12 +256,7 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
 
   describe('createListing', () => {
     it('maps a non-2xx SP-API response to a scrubbed ConnectorPlatformError with the exact sp_api_create_<status> code and platform', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 400,
-        ok: false,
-        body: { errors: [{ code: 'InvalidInput', message: 'attributes.item_name is required' }] },
-      });
+      respondSp(400, { errors: [{ code: 'InvalidInput', message: 'attributes.item_name is required' }] });
 
       const err = await createListing(buildListingInput()).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(ConnectorPlatformError);
@@ -314,11 +279,7 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
     });
 
     it('propagates a non-2xx LWA token response as lwa_<status>, uncaught by createListing', async () => {
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 400,
-        ok: false,
-        body: { error: 'invalid_client', error_description: 'client authentication failed' },
-      });
+      respond(400, { error: 'invalid_client', error_description: 'client authentication failed' });
 
       const err = await createListing(buildListingInput()).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(ConnectorPlatformError);
@@ -334,11 +295,7 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
 
   describe('createListing', () => {
     it('throws lwa_bad_response when the LWA token response is missing access_token', async () => {
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 200,
-        ok: true,
-        body: { token_type: 'bearer', expires_in: 3600 },
-      });
+      respond(200, { token_type: 'bearer', expires_in: 3600 });
 
       await expect(createListing(buildListingInput())).rejects.toMatchObject({
         code: 'lwa_bad_response',
@@ -347,23 +304,16 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
     });
 
     it('scrubs the access token out of the thrown message for a 403 createListing failure whose body embeds it', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        body: {
-          errors: [
-            {
-              code: 'Unauthorized',
-              message: `Access token ${TEST_ACCESS_TOKEN} rejected -- seller account suspended`,
-            },
-          ],
-        },
+      respondSp(403, {
+        errors: [
+          {
+            code: 'Unauthorized',
+            message: `Access token ${TEST_ACCESS_TOKEN} rejected -- seller account suspended`,
+          },
+        ],
       });
 
-      const err = await createListing(buildListingInput()).catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(ConnectorPlatformError);
-      expect((err as ConnectorPlatformError).message).not.toContain(TEST_ACCESS_TOKEN);
+      await expectScrubbedFailure(createListing(buildListingInput()));
     });
   });
 });
@@ -373,18 +323,13 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
 
   describe('createListing', () => {
     it('classifies a 403 suspension-shaped response and calls recordSuspensionSignal exactly once with a scrubbed, non-secret reason', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        body: {
-          errors: [
-            {
-              code: 'Unauthorized',
-              message: 'The seller account has been suspended and API access has been revoked.',
-            },
-          ],
-        },
+      respondSp(403, {
+        errors: [
+          {
+            code: 'Unauthorized',
+            message: 'The seller account has been suspended and API access has been revoked.',
+          },
+        ],
       });
 
       const input = buildListingInput();
@@ -402,15 +347,9 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
     });
 
     it('does not call recordSuspensionSignal for a transient 500 server error', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 500,
-        ok: false,
-        body: { errors: [{ code: 'InternalFailure', message: 'Internal Server Error' }] },
-      });
+      respondSp(500, { errors: [{ code: 'InternalFailure', message: 'Internal Server Error' }] });
 
-      await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
-      expect(recordSuspensionSignal).not.toHaveBeenCalled();
+      await expectCreateRejectedUnflagged();
     });
   });
 });
@@ -420,27 +359,15 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
 
   describe('createListing', () => {
     it('does not call recordSuspensionSignal for a 429 rate-limit response', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 429,
-        ok: false,
-        body: { errors: [{ code: 'QuotaExceeded', message: 'You exceeded your quota' }] },
-      });
+      respondSp(429, { errors: [{ code: 'QuotaExceeded', message: 'You exceeded your quota' }] });
 
-      await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
-      expect(recordSuspensionSignal).not.toHaveBeenCalled();
+      await expectCreateRejectedUnflagged();
     });
 
     it('does not call recordSuspensionSignal for an ambiguous 403 that does not mention suspension/revocation', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        body: { errors: [{ code: 'AccessDenied', message: 'Missing required IAM permission for this operation' }] },
-      });
+      respondSp(403, { errors: [{ code: 'AccessDenied', message: 'Missing required IAM permission for this operation' }] });
 
-      await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
-      expect(recordSuspensionSignal).not.toHaveBeenCalled();
+      await expectCreateRejectedUnflagged();
     });
 
     // SP_API_SUSPENSION_PATTERN has 3 independent alternations
@@ -451,12 +378,7 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
     // and avoids the other two anchor words entirely so a broken branch
     // can't be masked by one of its siblings still matching.
     it('classifies suspension via the "account...suspend" branch in isolation', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        body: { errors: [{ code: 'Forbidden', message: 'This account was permanently terminated.' }] },
-      });
+      respondSp(403, { errors: [{ code: 'Forbidden', message: 'This account was permanently terminated.' }] });
 
       await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
       expect(recordSuspensionSignal).toHaveBeenCalledTimes(1);
@@ -469,39 +391,23 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
 
   describe('createListing', () => {
     it('classifies suspension via the "seller...deactivat" branch in isolation', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        body: { errors: [{ code: 'Forbidden', message: 'This seller has been deactivated.' }] },
-      });
+      respondSp(403, { errors: [{ code: 'Forbidden', message: 'This seller has been deactivated.' }] });
 
       await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
       expect(recordSuspensionSignal).toHaveBeenCalledTimes(1);
     });
 
     it('classifies suspension via the "api access...revok" branch in isolation', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        body: { errors: [{ code: 'Forbidden', message: 'Your api access has recently been revoked.' }] },
-      });
+      respondSp(403, { errors: [{ code: 'Forbidden', message: 'Your api access has recently been revoked.' }] });
 
       await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
       expect(recordSuspensionSignal).toHaveBeenCalledTimes(1);
     });
 
     it('does not classify a bare "account" mention with no suspend/deactivate/terminate/revoke keyword', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        body: { errors: [{ code: 'Forbidden', message: 'This account cannot list in this category.' }] },
-      });
+      respondSp(403, { errors: [{ code: 'Forbidden', message: 'This account cannot list in this category.' }] });
 
-      await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
-      expect(recordSuspensionSignal).not.toHaveBeenCalled();
+      await expectCreateRejectedUnflagged();
     });
   });
 });
@@ -511,42 +417,25 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
 
   describe('createListing', () => {
     it('does not call recordSuspensionSignal for a 403 with a non-object body (extractSpApiErrors returns [])', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        body: 'account suspended -- plain string body, not the {errors:[...]} shape',
-      });
+      respondSp(403, 'account suspended -- plain string body, not the {errors:[...]} shape');
 
-      await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
-      expect(recordSuspensionSignal).not.toHaveBeenCalled();
+      await expectCreateRejectedUnflagged();
     });
 
     it('does not call recordSuspensionSignal for a 403 whose "errors" field is not an array', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        body: { errors: 'account suspended' },
-      });
+      respondSp(403, { errors: 'account suspended' });
 
-      await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
-      expect(recordSuspensionSignal).not.toHaveBeenCalled();
+      await expectCreateRejectedUnflagged();
     });
 
     it('does not call recordSuspensionSignal when error entries have non-string code/message fields', async () => {
       mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        // Non-object array entries and numeric code/message must be dropped
-        // (mapped to undefined), not stringified into the classification
-        // text -- otherwise "403" or similar could accidentally match.
-        body: { errors: [403, { code: 403, message: 403 }] },
-      });
+      // Non-object array entries and numeric code/message must be dropped
+      // (mapped to undefined), not stringified into the classification
+      // text -- otherwise "403" or similar could accidentally match.
+      respond(403, { errors: [403, { code: 403, message: 403 }] });
 
-      await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
-      expect(recordSuspensionSignal).not.toHaveBeenCalled();
+      await expectCreateRejectedUnflagged();
     });
   });
 });
@@ -556,24 +445,14 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
 
   describe('createListing', () => {
     it('classifies suspension from a string "code" field alone (message absent)', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        body: { errors: [{ code: 'AccountSuspended' }] },
-      });
+      respondSp(403, { errors: [{ code: 'AccountSuspended' }] });
 
       await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
       expect(recordSuspensionSignal).toHaveBeenCalledTimes(1);
     });
 
     it('does not crash on a null 403 body -- extractSpApiErrors returns [] instead of throwing', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        body: null,
-      });
+      respondSp(403, null);
 
       // A raw TypeError from indexing into null would fail this
       // instanceof check; only the guarded, safe path produces a
@@ -583,12 +462,7 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
     });
 
     it('records the reason as amazon_403_<code> when the matched error has a code', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        body: { errors: [{ code: 'AccountSuspended', message: 'account suspended' }] },
-      });
+      respondSp(403, { errors: [{ code: 'AccountSuspended', message: 'account suspended' }] });
 
       await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
       const [, , reason] = vi.mocked(recordSuspensionSignal).mock.calls[0];
@@ -602,12 +476,7 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
 
   describe('createListing', () => {
     it('records the reason as amazon_403_access_denied (fallback) when the matched error has no code', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 403,
-        ok: false,
-        body: { errors: [{ message: 'This seller account has been suspended.' }] },
-      });
+      respondSp(403, { errors: [{ message: 'This seller account has been suspended.' }] });
 
       await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
       const [, , reason] = vi.mocked(recordSuspensionSignal).mock.calls[0];
@@ -615,15 +484,9 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
     });
 
     it('does NOT call recordSuspensionSignal for a non-403 status whose body text happens to be suspension-shaped', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 500,
-        ok: false,
-        body: { errors: [{ code: 'InternalFailure', message: 'This account was permanently terminated.' }] },
-      });
+      respondSp(500, { errors: [{ code: 'InternalFailure', message: 'This account was permanently terminated.' }] });
 
-      await expect(createListing(buildListingInput())).rejects.toThrow(ConnectorPlatformError);
-      expect(recordSuspensionSignal).not.toHaveBeenCalled();
+      await expectCreateRejectedUnflagged();
     });
   });
 });
@@ -633,12 +496,7 @@ describe('Amazon connector -- configured (mocked HTTP)', () => {
 
   describe('updateListing', () => {
     it('sends a PATCH built from the patch fields and returns {ok:true} on success', async () => {
-      mockSuccessfulLwaExchange();
-      vi.mocked(apiFetch).mockResolvedValueOnce({
-        status: 200,
-        ok: true,
-        body: { sku: 'ext-listing-1', status: 'ACCEPTED' },
-      });
+      respondSp(200, { sku: 'ext-listing-1', status: 'ACCEPTED' });
 
       const result = await updateListing('ext-listing-1', 'tenant-abc', 'connection-xyz', {
         title: 'Updated title',

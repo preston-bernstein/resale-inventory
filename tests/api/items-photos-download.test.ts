@@ -2,22 +2,18 @@ import { describe, it, expect, vi } from 'vitest';
 import { v4 as uuidv4 } from 'uuid';
 import fs from 'fs';
 import path from 'path';
-import db from '@/lib/db';
 import { PHOTOS_ROOT } from '@/lib/photos';
-import { GET } from '@/app/api/items/[id]/photos/[photoId]/route';
-import { POST } from '@/app/api/items/[id]/photos/route';
-import { TINY_PNG_BASE64, fileFromBytes, getCurrentTenant, getRequest, insertClothingItem, jpegBytes, tinyPngFile, uploadRequest, usePhotoTenant } from './photoFixtures';
+import { TINY_PNG_BASE64, fileFromBytes, getPhoto, insertClothingItem, jpegBytes, seedPhoto, uploadFiles, uploadOnePhoto, usePhotoTenant } from './photoFixtures';
+import { expectJsonError, muteConsoleError } from './routeAssertions';
 
 describe('/api/items/[id]/photos/[photoId] (GET) › download (1 of 2)', () => {
   usePhotoTenant();
 
   it('GET on an uploaded PNG returns 200, the exact bytes, and Content-Type image/png', async () => {
     const id = insertClothingItem();
-    const uploadRes = await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
-    const uploadBody = await uploadRes.json();
-    const photoId = uploadBody.photos[0].id as string;
+    const { id: photoId } = await uploadOnePhoto(id);
 
-    const res = await GET(getRequest(id, photoId), { params: Promise.resolve({ id, photoId }) });
+    const res = await getPhoto(id, photoId);
     expect(res.status).toBe(200);
     expect(res.headers.get('Content-Type')).toBe('image/png');
     const bytes = Buffer.from(await res.arrayBuffer());
@@ -27,11 +23,11 @@ describe('/api/items/[id]/photos/[photoId] (GET) › download (1 of 2)', () => {
   it('GET on an uploaded JPEG returns Content-Type image/jpeg (.jpg extension mapping)', async () => {
     const id = insertClothingItem();
     const file = fileFromBytes(jpegBytes(), 'photo.jpg', 'image/jpeg');
-    const uploadRes = await POST(uploadRequest(id, [file]), { params: Promise.resolve({ id }) });
+    const uploadRes = await uploadFiles(id, [file]);
     const uploadBody = await uploadRes.json();
     const photoId = uploadBody.photos[0].id as string;
 
-    const res = await GET(getRequest(id, photoId), { params: Promise.resolve({ id, photoId }) });
+    const res = await getPhoto(id, photoId);
     expect(res.status).toBe(200);
     expect(res.headers.get('Content-Type')).toBe('image/jpeg');
   });
@@ -50,12 +46,9 @@ describe('/api/items/[id]/photos/[photoId] (GET) › download (2 of 2)', () => {
     fs.mkdirSync(itemDir, { recursive: true });
     const weirdBytes = Buffer.from([0x01, 0x02, 0x03, 0x04]);
     fs.writeFileSync(path.join(itemDir, 'weird.xyz'), weirdBytes);
-    const photoId = uuidv4();
-    db.prepare(
-      'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-    ).run(photoId, id, `${id}/weird.xyz`, 1, getCurrentTenant().tenantId);
+    const photoId = seedPhoto(id, `${id}/weird.xyz`);
 
-    const res = await GET(getRequest(id, photoId), { params: Promise.resolve({ id, photoId }) });
+    const res = await getPhoto(id, photoId);
     expect(res.status).toBe(200);
     expect(res.headers.get('Content-Type')).toBe('application/octet-stream');
     const bytes = Buffer.from(await res.arrayBuffer());
@@ -67,37 +60,24 @@ describe('/api/items/[id]/photos/[photoId] (GET) › download errors (1 of 3)', 
   usePhotoTenant();
 
   it('GET with a malformed (non-UUIDv4) item id returns 400', async () => {
-    const res = await GET(getRequest('not-a-uuid', uuidv4()), {
-      params: Promise.resolve({ id: 'not-a-uuid', photoId: uuidv4() }),
-    });
-    expect(res.status).toBe(400);
-    const body = await res.json();
-    expect(body.error).toBe('Invalid item id.');
+    const res = await getPhoto('not-a-uuid', uuidv4());
+    await expectJsonError(res, 400, 'Invalid item id.');
   });
 
   it('GET on a non-existent photoId returns 404', async () => {
     const id = insertClothingItem();
     const missingPhotoId = uuidv4();
-    const res = await GET(getRequest(id, missingPhotoId), {
-      params: Promise.resolve({ id, photoId: missingPhotoId }),
-    });
-    expect(res.status).toBe(404);
-    const body = await res.json();
-    expect(body.error).toBe('Photo not found.');
+    const res = await getPhoto(id, missingPhotoId);
+    await expectJsonError(res, 404, 'Photo not found.');
   });
 
   it('GET on a photoId belonging to a different item returns 404 (IDOR defense)', async () => {
     const idA = insertClothingItem();
     const idB = insertClothingItem();
-    const photoId = uuidv4();
-    db.prepare(
-      'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-    ).run(photoId, idA, `${idA}/p1.png`, 1, getCurrentTenant().tenantId);
+    const photoId = seedPhoto(idA, `${idA}/p1.png`);
 
-    const res = await GET(getRequest(idB, photoId), { params: Promise.resolve({ id: idB, photoId }) });
-    expect(res.status).toBe(404);
-    const body = await res.json();
-    expect(body.error).toBe('Photo not found.');
+    const res = await getPhoto(idB, photoId);
+    await expectJsonError(res, 404, 'Photo not found.');
   });
 });
 
@@ -115,30 +95,20 @@ describe('/api/items/[id]/photos/[photoId] (GET) › download errors (2 of 3)', 
     // indistinguishable from the response alone.
     const id = insertClothingItem();
     fs.mkdirSync(path.join(PHOTOS_ROOT, id), { recursive: true });
-    const photoId = uuidv4();
-    db.prepare(
-      'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-    ).run(photoId, id, '', 1, getCurrentTenant().tenantId);
+    const photoId = seedPhoto(id, '');
 
-    const res = await GET(getRequest(id, photoId), { params: Promise.resolve({ id, photoId }) });
-    expect(res.status).toBe(404);
-    const body = await res.json();
-    expect(body.error).toBe('Photo not found.');
+    const res = await getPhoto(id, photoId);
+    await expectJsonError(res, 404, 'Photo not found.');
   });
 
   it('a DB row that points at a file missing from disk (drift) 404s instead of 500 (real ENOENT)', async () => {
     const id = insertClothingItem();
-    const photoId = uuidv4();
     // Row exists, but no file was ever written for it — a genuine ENOENT
     // on fs.readFileSync, no mocking required.
-    db.prepare(
-      'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-    ).run(photoId, id, `${id}/does-not-exist-on-disk.png`, 1, getCurrentTenant().tenantId);
+    const photoId = seedPhoto(id, `${id}/does-not-exist-on-disk.png`);
 
-    const res = await GET(getRequest(id, photoId), { params: Promise.resolve({ id, photoId }) });
-    expect(res.status).toBe(404);
-    const body = await res.json();
-    expect(body.error).toBe('Photo not found.');
+    const res = await getPhoto(id, photoId);
+    await expectJsonError(res, 404, 'Photo not found.');
   });
 });
 
@@ -147,11 +117,9 @@ describe('/api/items/[id]/photos/[photoId] (GET) › download errors (3 of 3)', 
 
   it('a non-ENOENT read error is not swallowed — it is logged and returns 500', async () => {
     const id = insertClothingItem();
-    const uploadRes = await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
-    const uploadBody = await uploadRes.json();
-    const photoId = uploadBody.photos[0].id as string;
+    const { id: photoId } = await uploadOnePhoto(id);
 
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const errSpy = muteConsoleError();
     const readSpy = vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
       const err = new Error('permission denied') as NodeJS.ErrnoException;
       err.code = 'EACCES';
@@ -159,10 +127,8 @@ describe('/api/items/[id]/photos/[photoId] (GET) › download errors (3 of 3)', 
     });
 
     try {
-      const res = await GET(getRequest(id, photoId), { params: Promise.resolve({ id, photoId }) });
-      expect(res.status).toBe(500);
-      const body = await res.json();
-      expect(body.error).toBe('Internal server error.');
+      const res = await getPhoto(id, photoId);
+      await expectJsonError(res, 500, 'Internal server error.');
       expect(errSpy).toHaveBeenCalledWith(
         'GET /api/items/[id]/photos/[photoId] error:',
         expect.any(Error),

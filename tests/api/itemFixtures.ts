@@ -74,7 +74,7 @@ export function validElectronics(overrides: Record<string, unknown> = {}) {
   };
 }
 
-export function cleanTables() {
+function cleanTables() {
   db.exec(
     'DELETE FROM item_photos; DELETE FROM price_history; DELETE FROM item_platforms; ' +
     'DELETE FROM clothing_details; DELETE FROM book_details; DELETE FROM electronics_details; DELETE FROM items;',

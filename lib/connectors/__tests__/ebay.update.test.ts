@@ -5,6 +5,7 @@ import {
   TENANT_ID,
   baseInput,
   captureThrown,
+  respondOfferLookup,
 } from './ebay.fixtures';
 import { recordSuspensionSignal } from '@/lib/connections';
 import { getFreshAccessToken } from '../apiCredential';
@@ -19,39 +20,36 @@ import {
   ebayConnector,
 } from '../ebay';
 import { ConnectorPlatformError, ConnectorNotConfiguredError } from '../types';
+import { respond, respondAlways } from './apiResponses';
+import { expectUnhealthyWithout } from './healthAssertions';
+
+/** Marks sold against a 403 carrying `message`, and returns the recorded suspension reason. */
+async function recordedReasonFor(message: string) {
+  respondAlways(403, { errors: [{ message }] });
+
+  await expect(markSold('offer-abc', TENANT_ID, CONNECTION_ID)).rejects.toThrow(ConnectorPlatformError);
+
+  return vi.mocked(recordSuspensionSignal).mock.calls[0][2];
+}
 
 describe('updateListing', () => {
   it('scrubs the access token out of the thrown error message at each of the 3 failing steps (GET offer / inventory PUT / offer PUT)', async () => {
     // GET offer failure with the token echoed back.
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 500,
-      ok: false,
-      body: { errors: [{ message: `internal error, saw token ${FAKE_SECRET_TOKEN}` }] },
-    });
+    respondAlways(500, { errors: [{ message: `internal error, saw token ${FAKE_SECRET_TOKEN}` }] });
     const thrown1 = await captureThrown(() => updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { title: 'x' }));
     expect((thrown1 as ConnectorPlatformError).message).not.toContain(FAKE_SECRET_TOKEN);
 
     // Inventory PUT failure with the token echoed back.
     vi.mocked(apiFetch).mockReset();
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { sku: 'item-1-abc123', listingDescription: 'desc' } })
-      .mockResolvedValueOnce({
-        status: 500,
-        ok: false,
-        body: { errors: [{ message: `internal error, saw token ${FAKE_SECRET_TOKEN}` }] },
-      });
+    respondOfferLookup();
+    respond(500, { errors: [{ message: `internal error, saw token ${FAKE_SECRET_TOKEN}` }] });
     const thrown2 = await captureThrown(() => updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { title: 'x' }));
     expect((thrown2 as ConnectorPlatformError).message).not.toContain(FAKE_SECRET_TOKEN);
 
     // Offer PUT failure with the token echoed back.
     vi.mocked(apiFetch).mockReset();
-    vi.mocked(apiFetch)
-      .mockResolvedValueOnce({ status: 200, ok: true, body: { sku: 'item-1-abc123', listingDescription: 'desc' } })
-      .mockResolvedValueOnce({
-        status: 500,
-        ok: false,
-        body: { errors: [{ message: `internal error, saw token ${FAKE_SECRET_TOKEN}` }] },
-      });
+    respondOfferLookup();
+    respond(500, { errors: [{ message: `internal error, saw token ${FAKE_SECRET_TOKEN}` }] });
     const thrown3 = await captureThrown(() => updateListing('offer-abc', TENANT_ID, CONNECTION_ID, { priceCents: 999 }));
     expect((thrown3 as ConnectorPlatformError).message).not.toContain(FAKE_SECRET_TOKEN);
   });
@@ -59,7 +57,7 @@ describe('updateListing', () => {
 
 describe('markSold / delist', () => {
   it('markSold succeeds against a mocked withdraw response', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 200, ok: true, body: {} });
+    respondAlways(200, {});
 
     const result = await markSold('offer-abc', TENANT_ID, CONNECTION_ID);
 
@@ -71,7 +69,7 @@ describe('markSold / delist', () => {
   });
 
   it('markSold returns {ok:false, reason:"not_found"} for a mocked 404, not a throw', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 404, ok: false, body: { errors: [{ message: 'not found' }] } });
+    respondAlways(404, { errors: [{ message: 'not found' }] });
 
     const result = await markSold('gone', TENANT_ID, CONNECTION_ID);
 
@@ -79,7 +77,7 @@ describe('markSold / delist', () => {
   });
 
   it('delist succeeds against a mocked withdraw response', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 200, ok: true, body: {} });
+    respondAlways(200, {});
 
     const result = await delist('offer-abc', TENANT_ID, CONNECTION_ID);
 
@@ -87,7 +85,7 @@ describe('markSold / delist', () => {
   });
 
   it('delist returns {ok:false, reason:"not_found"} for a mocked 404, not a throw', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 404, ok: false, body: { errors: [{ message: 'not found' }] } });
+    respondAlways(404, { errors: [{ message: 'not found' }] });
 
     const result = await delist('gone', TENANT_ID, CONNECTION_ID);
 
@@ -97,7 +95,7 @@ describe('markSold / delist', () => {
 
 describe('markSold / delist', () => {
   it('markSold sends the exact withdraw request: POST, {reason:"NOT_AVAILABLE"} body, Bearer + Content-Language headers', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 200, ok: true, body: {} });
+    respondAlways(200, {});
 
     await markSold('offer-abc', TENANT_ID, CONNECTION_ID);
 
@@ -109,7 +107,7 @@ describe('markSold / delist', () => {
   });
 
   it('markSold throws mark_sold_<status> (a distinct opCode from delist) on a non-not-found failure', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 500, ok: false, body: { errors: [{ message: 'internal error' }] } });
+    respondAlways(500, { errors: [{ message: 'internal error' }] });
 
     const thrown = await captureThrown(() => markSold('offer-abc', TENANT_ID, CONNECTION_ID));
 
@@ -118,13 +116,13 @@ describe('markSold / delist', () => {
   });
 
   it('delist sends the same body {reason:"NOT_AVAILABLE"} as markSold, and throws delist_<status> (a distinct opCode) on failure', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 200, ok: true, body: {} });
+    respondAlways(200, {});
     await delist('offer-abc', TENANT_ID, CONNECTION_ID);
     const [, options] = vi.mocked(apiFetch).mock.calls[0];
     expect(options?.body).toEqual({ reason: 'NOT_AVAILABLE' });
 
     vi.mocked(apiFetch).mockReset();
-    vi.mocked(apiFetch).mockResolvedValue({ status: 500, ok: false, body: { errors: [{ message: 'internal error' }] } });
+    respondAlways(500, { errors: [{ message: 'internal error' }] });
 
     const thrown = await captureThrown(() => delist('offer-abc', TENANT_ID, CONNECTION_ID));
 
@@ -135,17 +133,17 @@ describe('markSold / delist', () => {
 
 describe('markSold / delist', () => {
   it('isNotFoundResponse recognizes text-based not-found signals (invalid sku/offer, does not exist) even on a non-404 status', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 400, ok: false, body: { errors: [{ message: 'Invalid offer identifier' }] } });
+    respondAlways(400, { errors: [{ message: 'Invalid offer identifier' }] });
     await expect(markSold('offer-abc', TENANT_ID, CONNECTION_ID)).resolves.toEqual({ ok: false, reason: 'not_found' });
 
-    vi.mocked(apiFetch).mockResolvedValue({ status: 400, ok: false, body: { errors: [{ message: 'The requested resource does not exist' }] } });
+    respondAlways(400, { errors: [{ message: 'The requested resource does not exist' }] });
     await expect(delist('offer-abc', TENANT_ID, CONNECTION_ID)).resolves.toEqual({ ok: false, reason: 'not_found' });
   });
 });
 
 describe('checkConnectionHealth', () => {
   it('returns {healthy:true} on a mocked successful response', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 200, ok: true, body: { inventoryItems: [] } });
+    respondAlways(200, { inventoryItems: [] });
 
     const result = await checkConnectionHealth(TENANT_ID, CONNECTION_ID);
 
@@ -153,7 +151,7 @@ describe('checkConnectionHealth', () => {
   });
 
   it('returns {healthy:false, ...} on a mocked failure, without throwing', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 500, ok: false, body: { errors: [{ message: 'internal error' }] } });
+    respondAlways(500, { errors: [{ message: 'internal error' }] });
 
     const result = await checkConnectionHealth(TENANT_ID, CONNECTION_ID);
 
@@ -181,7 +179,7 @@ describe('checkConnectionHealth', () => {
   });
 
   it('sends the exact GET request (URL, method, Bearer header) to the inventory_item list endpoint', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 200, ok: true, body: { inventoryItems: [] } });
+    respondAlways(200, { inventoryItems: [] });
 
     await checkConnectionHealth(TENANT_ID, CONNECTION_ID);
 
@@ -194,7 +192,7 @@ describe('checkConnectionHealth', () => {
 
 describe('checkConnectionHealth', () => {
   it('the returned detail string includes the exact failing status code', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 503, ok: false, body: { errors: [{ message: 'unavailable' }] } });
+    respondAlways(503, { errors: [{ message: 'unavailable' }] });
 
     const result = await checkConnectionHealth(TENANT_ID, CONNECTION_ID);
 
@@ -213,10 +211,7 @@ describe('checkConnectionHealth', () => {
   it('scrubs the access token out of the detail string when apiFetch rejects with an Error whose message echoes the token', async () => {
     vi.mocked(apiFetch).mockRejectedValue(new Error(`connection reset, token was ${FAKE_SECRET_TOKEN}`));
 
-    const result = await checkConnectionHealth(TENANT_ID, CONNECTION_ID);
-
-    expect(result.healthy).toBe(false);
-    expect(result.detail).not.toContain(FAKE_SECRET_TOKEN);
+    await expectUnhealthyWithout(checkConnectionHealth(TENANT_ID, CONNECTION_ID), FAKE_SECRET_TOKEN);
   });
 });
 
@@ -237,11 +232,7 @@ describe('suspension classification', () => {
   });
 
   it('a mocked suspension-shaped 403 response triggers exactly one recordSuspensionSignal call with a scrubbed reason', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 403,
-      ok: false,
-      body: { errors: [{ message: `seller account is suspended, token was ${FAKE_SECRET_TOKEN}` }] },
-    });
+    respondAlways(403, { errors: [{ message: `seller account is suspended, token was ${FAKE_SECRET_TOKEN}` }] });
 
     await expect(markSold('offer-abc', TENANT_ID, CONNECTION_ID)).rejects.toThrow(ConnectorPlatformError);
 
@@ -255,7 +246,7 @@ describe('suspension classification', () => {
   });
 
   it('a mocked transient error (500) does NOT trigger recordSuspensionSignal', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 500, ok: false, body: { errors: [{ message: 'internal server error' }] } });
+    respondAlways(500, { errors: [{ message: 'internal server error' }] });
 
     await expect(markSold('offer-abc', TENANT_ID, CONNECTION_ID)).rejects.toThrow(ConnectorPlatformError);
 
@@ -265,7 +256,7 @@ describe('suspension classification', () => {
 
 describe('suspension classification', () => {
   it('a mocked rate-limit error (429) does NOT trigger recordSuspensionSignal', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({ status: 429, ok: false, body: { errors: [{ message: 'rate limited' }] } });
+    respondAlways(429, { errors: [{ message: 'rate limited' }] });
 
     await expect(markSold('offer-abc', TENANT_ID, CONNECTION_ID)).rejects.toThrow(ConnectorPlatformError);
 
@@ -340,56 +331,24 @@ describe('suspension classification', () => {
   });
 
   it('classifySuspensionReason (via recordSuspensionSignal) picks "account_restricted" for a "restrict"-shaped 403 body', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 403,
-      ok: false,
-      body: { errors: [{ message: 'account is restricted from selling' }] },
-    });
-
-    await expect(markSold('offer-abc', TENANT_ID, CONNECTION_ID)).rejects.toThrow(ConnectorPlatformError);
-
-    const [, , reasonArg] = vi.mocked(recordSuspensionSignal).mock.calls[0];
+    const reasonArg = await recordedReasonFor('account is restricted from selling');
     expect(reasonArg).toBe('ebay_403_account_restricted');
   });
 });
 
 describe('suspension classification', () => {
   it('classifySuspensionReason picks "seller_ineligible" for a body mentioning "eligible" but not "restrict"/"suspend"', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 403,
-      ok: false,
-      body: { errors: [{ message: 'this seller is not eligible to sell in this category' }] },
-    });
-
-    await expect(markSold('offer-abc', TENANT_ID, CONNECTION_ID)).rejects.toThrow(ConnectorPlatformError);
-
-    const [, , reasonArg] = vi.mocked(recordSuspensionSignal).mock.calls[0];
+    const reasonArg = await recordedReasonFor('this seller is not eligible to sell in this category');
     expect(reasonArg).toBe('ebay_403_seller_ineligible');
   });
 
   it('classifySuspensionReason falls back to "suspected_suspension" for a suspension-classified body matching none of restrict/suspend/eligible', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 403,
-      ok: false,
-      body: { errors: [{ message: 'selling privileges have been revoked' }] },
-    });
-
-    await expect(markSold('offer-abc', TENANT_ID, CONNECTION_ID)).rejects.toThrow(ConnectorPlatformError);
-
-    const [, , reasonArg] = vi.mocked(recordSuspensionSignal).mock.calls[0];
+    const reasonArg = await recordedReasonFor('selling privileges have been revoked');
     expect(reasonArg).toBe('ebay_403_suspected_suspension');
   });
 
   it('classifySuspensionReason prefers "restricted" over "suspended" when a body mentions both (restrict checked first)', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 403,
-      ok: false,
-      body: { errors: [{ message: 'account is restricted and effectively suspended' }] },
-    });
-
-    await expect(markSold('offer-abc', TENANT_ID, CONNECTION_ID)).rejects.toThrow(ConnectorPlatformError);
-
-    const [, , reasonArg] = vi.mocked(recordSuspensionSignal).mock.calls[0];
+    const reasonArg = await recordedReasonFor('account is restricted and effectively suspended');
     expect(reasonArg).toBe('ebay_403_account_restricted');
   });
 });
@@ -399,7 +358,7 @@ describe('suspension classification', () => {
     const circular: Record<string, unknown> = { message: 'account suspended structure' };
     circular.self = circular;
 
-    vi.mocked(apiFetch).mockResolvedValue({ status: 500, ok: false, body: circular });
+    respondAlways(500, circular);
 
     const thrown = await captureThrown(() => markSold('offer-abc', TENANT_ID, CONNECTION_ID));
 
@@ -423,11 +382,7 @@ describe('ebayConnector', () => {
 
 describe('secret scrubbing in thrown errors', () => {
   it('never leaks the seeded fake access token into a ConnectorPlatformError message', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 500,
-      ok: false,
-      body: { errors: [{ message: `internal error, token was ${FAKE_SECRET_TOKEN}` }] },
-    });
+    respondAlways(500, { errors: [{ message: `internal error, token was ${FAKE_SECRET_TOKEN}` }] });
 
     const thrown = await captureThrown(() => markSold('offer-abc', TENANT_ID, CONNECTION_ID));
 
@@ -437,16 +392,9 @@ describe('secret scrubbing in thrown errors', () => {
   });
 
   it('never leaks the access token into checkConnectionHealth\'s returned detail string', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 500,
-      ok: false,
-      body: { errors: [{ message: `internal error, token was ${FAKE_SECRET_TOKEN}` }] },
-    });
+    respondAlways(500, { errors: [{ message: `internal error, token was ${FAKE_SECRET_TOKEN}` }] });
 
-    const result = await checkConnectionHealth(TENANT_ID, CONNECTION_ID);
-
-    expect(result.healthy).toBe(false);
-    expect(result.detail).not.toContain(FAKE_SECRET_TOKEN);
+    await expectUnhealthyWithout(checkConnectionHealth(TENANT_ID, CONNECTION_ID), FAKE_SECRET_TOKEN);
   });
 });
 

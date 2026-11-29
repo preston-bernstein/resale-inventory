@@ -6,6 +6,7 @@ import db from '@/lib/db';
 import { DELETE, GET, POST } from '@/app/api/items/[id]/phone-session/route';
 import { createTestTenant } from '../tenantFixtures';
 import { createItemSeeder } from './itemSeed';
+import { expectJsonBody, expectJsonError, failNextTransaction, muteConsoleError, routeParams } from './routeAssertions';
 
 const TAILNET_HOST = 'myapp.beta.ts.net';
 
@@ -93,7 +94,7 @@ function insertItemPhoto(itemId: string, overrides: Record<string, unknown> = {}
   return photoId;
 }
 
-function setupPOSTApiItemsId() {
+function usePhoneSessionTenant() {
   beforeEach(() => {
     db.exec(
       'DELETE FROM phone_pairing_tokens; DELETE FROM item_photos; DELETE FROM price_history; ' +
@@ -103,12 +104,54 @@ function setupPOSTApiItemsId() {
   });
 }
 
+function postSession(id: string, host?: string | null) {
+  return POST(postRequest(id, host), routeParams({ id }));
+}
+
+function getSession(id: string) {
+  return GET(getRequest(id), routeParams({ id }));
+}
+
+function endSession(id: string) {
+  return DELETE(deleteRequest(id), routeParams({ id }));
+}
+
+function activeTokenCount(itemId: string): number {
+  const row = db
+    .prepare("SELECT COUNT(*) as cnt FROM phone_pairing_tokens WHERE item_id = ? AND status = 'active'")
+    .get(itemId) as { cnt: number };
+  return row.cnt;
+}
+
+function tokenCount(itemId: string): number {
+  const row = db
+    .prepare('SELECT COUNT(*) as cnt FROM phone_pairing_tokens WHERE item_id = ?')
+    .get(itemId) as { cnt: number };
+  return row.cnt;
+}
+
+/** Break the next db.prepare() call, run `call`, and assert it is logged under `logLabel` as a 500. */
+async function expectLoggedDbFailure(call: () => Promise<Response>, logLabel: string) {
+  const errSpy = muteConsoleError();
+  const dbSpy = vi.spyOn(db, 'prepare').mockImplementationOnce(() => {
+    throw new Error('simulated db failure');
+  });
+
+  try {
+    await expectJsonError(await call(), 500, 'Internal server error.');
+    expect(errSpy).toHaveBeenCalledWith(logLabel, expect.any(Error));
+  } finally {
+    dbSpy.mockRestore();
+    errSpy.mockRestore();
+  }
+}
+
 describe('POST /api/items/[id]/phone-session › issuing tokens', () => {
-  setupPOSTApiItemsId();
+  usePhoneSessionTenant();
 
   it('issues a token for a clothing item: 201 with url and expires_at', async () => {
     const id = insertClothingItem();
-    const res = await POST(postRequest(id), { params: Promise.resolve({ id }) });
+    const res = await postSession(id);
     expect(res.status).toBe(201);
     const body = await res.json();
     expect(body.url).toMatch(new RegExp(`^https://${TAILNET_HOST}/phone/[0-9a-f]{64}$`));
@@ -125,7 +168,7 @@ describe('POST /api/items/[id]/phone-session › issuing tokens', () => {
 
   it('the raw token in the url does not appear anywhere else observable (only in the response body)', async () => {
     const id = insertClothingItem();
-    const res = await POST(postRequest(id), { params: Promise.resolve({ id }) });
+    const res = await postSession(id);
     const body = await res.json();
     const rawToken = (body.url as string).split('/phone/')[1];
     expect(rawToken).toMatch(/^[0-9a-f]{64}$/);
@@ -139,74 +182,58 @@ describe('POST /api/items/[id]/phone-session › issuing tokens', () => {
 
   it('a non-clothing (book) item returns 422 with the category-specific message, and no token is created', async () => {
     const id = insertBookItem();
-    const res = await POST(postRequest(id), { params: Promise.resolve({ id }) });
-    expect(res.status).toBe(422);
-    const body = await res.json();
-    expect(body.error).toBe("Photos are not supported for category 'book'.");
+    const res = await postSession(id);
+    await expectJsonError(res, 422, "Photos are not supported for category 'book'.");
 
-    const count = db
-      .prepare('SELECT COUNT(*) as cnt FROM phone_pairing_tokens WHERE item_id = ?')
-      .get(id) as { cnt: number };
-    expect(count.cnt).toBe(0);
+    expect(tokenCount(id)).toBe(0);
   });
 });
 
 describe('POST /api/items/[id]/phone-session › bad ids and origins', () => {
-  setupPOSTApiItemsId();
+  usePhoneSessionTenant();
 
   it('an unknown item id returns 404', async () => {
     const id = uuidv4();
-    const res = await POST(postRequest(id), { params: Promise.resolve({ id }) });
-    expect(res.status).toBe(404);
-    const body = await res.json();
-    expect(body.error).toBe('Not found.');
+    const res = await postSession(id);
+    await expectJsonError(res, 404, 'Not found.');
   });
 
   it('a malformed (non-UUIDv4) item id returns 400 before any DB lookup', async () => {
-    const res = await POST(postRequest('not-a-uuid'), {
-      params: Promise.resolve({ id: 'not-a-uuid' }),
-    });
-    expect(res.status).toBe(400);
-    const body = await res.json();
-    expect(body.error).toBe('Invalid item id.');
+    const res = await postSession('not-a-uuid');
+    await expectJsonError(res, 400, 'Invalid item id.');
   });
 
   it('when the tailnet origin cannot be resolved, returns 409 and issues no token', async () => {
     const id = insertClothingItem();
     // No Host header at all resolves to null in resolveTailnetOrigin.
-    const res = await POST(postRequest(id, null), { params: Promise.resolve({ id }) });
+    const res = await postSession(id, null);
     expect(res.status).toBe(409);
     const body = await res.json();
     expect(body.error).toMatch(/tailnet origin/);
     expect(body.error).toMatch(/ts\.net/);
 
-    const count = db
-      .prepare('SELECT COUNT(*) as cnt FROM phone_pairing_tokens WHERE item_id = ?')
-      .get(id) as { cnt: number };
-    expect(count.cnt).toBe(0);
+    expect(tokenCount(id)).toBe(0);
   });
 
   it('a localhost/LAN-IP Host header (not a valid tailnet origin) returns 409', async () => {
     const id = insertClothingItem();
     // 172.16.0.50 is an RFC1918 fixture chosen off the operator's real LAN —
     // see tests/opsec/no-real-infra-literals.test.ts.
-    const res = await POST(postRequest(id, '172.16.0.50:3000'), {
-      params: Promise.resolve({ id }),
-    });
+    const res = await postSession(id, '172.16.0.50:3000');
     expect(res.status).toBe(409);
   });
 });
 
 describe('POST /api/items/[id]/phone-session › reissuing and unexpected errors (1 of 2)', () => {
-  setupPOSTApiItemsId();
+  usePhoneSessionTenant();
 
   it('a second POST for the same item invalidates the prior token and issues a fresh one', async () => {
     const id = insertClothingItem();
-    const res1 = await POST(postRequest(id), { params: Promise.resolve({ id }) });
+    const res1 = await postSession(id);
     const body1 = await res1.json();
     const token1 = (body1.url as string).split('/phone/')[1];
 
-    const res2 = await POST(postRequest(id), { params: Promise.resolve({ id }) });
+    const res2 = await postSession(id);
     expect(res2.status).toBe(201);
     const body2 = await res2.json();
     const token2 = (body2.url as string).split('/phone/')[1];
@@ -227,30 +254,21 @@ describe('POST /api/items/[id]/phone-session › reissuing and unexpected errors
     expect(row2?.status).toBe('active');
 
     // Exactly one active row remains for this item.
-    const activeCount = db
-      .prepare("SELECT COUNT(*) as cnt FROM phone_pairing_tokens WHERE item_id = ? AND status = 'active'")
-      .get(id) as { cnt: number };
-    expect(activeCount.cnt).toBe(1);
+    expect(activeTokenCount(id)).toBe(1);
   });
 });
 
 describe('POST /api/items/[id]/phone-session › reissuing and unexpected errors (2 of 2)', () => {
-  setupPOSTApiItemsId();
+  usePhoneSessionTenant();
 
   it('an unexpected error is caught, logged (without leaking the raw token), and returns 500', async () => {
     const id = insertClothingItem();
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const txnSpy = vi
-      .spyOn(db, 'transaction')
-      .mockReturnValueOnce((() => {
-        throw new Error('simulated transaction failure');
-      }) as unknown as ReturnType<typeof db.transaction>);
+    const errSpy = muteConsoleError();
+    const txnSpy = failNextTransaction();
 
     try {
-      const res = await POST(postRequest(id), { params: Promise.resolve({ id }) });
-      expect(res.status).toBe(500);
-      const body = await res.json();
-      expect(body.error).toBe('Internal server error.');
+      const res = await postSession(id);
+      await expectJsonError(res, 500, 'Internal server error.');
       expect(errSpy).toHaveBeenCalledWith(
         'POST /api/items/[id]/phone-session error:',
         expect.any(Error),
@@ -262,24 +280,13 @@ describe('POST /api/items/[id]/phone-session › reissuing and unexpected errors
   });
 });
 
-function setupGETApiItemsId() {
-  beforeEach(() => {
-    db.exec(
-      'DELETE FROM phone_pairing_tokens; DELETE FROM item_photos; DELETE FROM price_history; ' +
-      'DELETE FROM item_platforms; DELETE FROM clothing_details; DELETE FROM book_details; DELETE FROM items;',
-    );
-    currentTenant = createTestTenant();
-  });
-}
-
 describe('GET /api/items/[id]/phone-session › status none and waiting', () => {
-  setupGETApiItemsId();
+  usePhoneSessionTenant();
 
   it("an item with no token ever issued returns status 'none', null expires_at, empty photos", async () => {
     const id = insertClothingItem();
-    const res = await GET(getRequest(id), { params: Promise.resolve({ id }) });
-    expect(res.status).toBe(200);
-    const body = await res.json();
+    const res = await getSession(id);
+    const body = await expectJsonBody(res, 200);
     expect(body.status).toBe('none');
     expect(body.expires_at).toBeNull();
     expect(body.photos).toEqual([]);
@@ -290,16 +297,15 @@ describe('GET /api/items/[id]/phone-session › status none and waiting', () => 
     const expiresAt = Date.now() + 15 * 60 * 1000;
     insertPairingToken(id, { status: 'active', expires_at: expiresAt, first_accessed_at: null });
 
-    const res = await GET(getRequest(id), { params: Promise.resolve({ id }) });
-    expect(res.status).toBe(200);
-    const body = await res.json();
+    const res = await getSession(id);
+    const body = await expectJsonBody(res, 200);
     expect(body.status).toBe('waiting');
     expect(body.expires_at).toBe(expiresAt);
   });
 });
 
 describe('GET /api/items/[id]/phone-session › connected, expired and ended (1 of 2)', () => {
-  setupGETApiItemsId();
+  usePhoneSessionTenant();
 
   it("an active token the phone has opened returns status 'connected'", async () => {
     const id = insertClothingItem();
@@ -318,16 +324,15 @@ describe('GET /api/items/[id]/phone-session › connected, expired and ended (1 
       first_accessed_at: createdAt,
     });
 
-    const res = await GET(getRequest(id), { params: Promise.resolve({ id }) });
-    expect(res.status).toBe(200);
-    const body = await res.json();
+    const res = await getSession(id);
+    const body = await expectJsonBody(res, 200);
     expect(body.status).toBe('connected');
     expect(body.expires_at).toBe(expiresAt);
   });
 });
 
 describe('GET /api/items/[id]/phone-session › connected, expired and ended (2 of 2)', () => {
-  setupGETApiItemsId();
+  usePhoneSessionTenant();
 
   it("an active token past its expiry returns status 'expired'", async () => {
     const id = insertClothingItem();
@@ -339,9 +344,8 @@ describe('GET /api/items/[id]/phone-session › connected, expired and ended (2 
       first_accessed_at: null,
     });
 
-    const res = await GET(getRequest(id), { params: Promise.resolve({ id }) });
-    expect(res.status).toBe(200);
-    const body = await res.json();
+    const res = await getSession(id);
+    const body = await expectJsonBody(res, 200);
     expect(body.status).toBe('expired');
     expect(body.expires_at).toBe(expiresAt);
   });
@@ -351,23 +355,22 @@ describe('GET /api/items/[id]/phone-session › connected, expired and ended (2 
     const expiresAt = Date.now() + 15 * 60 * 1000;
     insertPairingToken(id, { status: 'ended', expires_at: expiresAt, first_accessed_at: null });
 
-    const res = await GET(getRequest(id), { params: Promise.resolve({ id }) });
-    expect(res.status).toBe(200);
-    const body = await res.json();
+    const res = await getSession(id);
+    const body = await expectJsonBody(res, 200);
     expect(body.status).toBe('ended');
     expect(body.expires_at).toBe(expiresAt);
   });
 });
 
 describe('GET /api/items/[id]/phone-session › photos and bad ids (1 of 2)', () => {
-  setupGETApiItemsId();
+  usePhoneSessionTenant();
 
   it('photos array reflects current item_photos rows in sort_order', async () => {
     const id = insertClothingItem();
     insertItemPhoto(id, { sort_order: 2, path: `${id}/second.jpg` });
     insertItemPhoto(id, { sort_order: 1, path: `${id}/first.jpg` });
 
-    const res = await GET(getRequest(id), { params: Promise.resolve({ id }) });
+    const res = await getSession(id);
     expect(res.status).toBe(200);
     const body = await res.json();
     expect(body.photos).toHaveLength(2);
@@ -378,12 +381,8 @@ describe('GET /api/items/[id]/phone-session › photos and bad ids (1 of 2)', ()
   });
 
   it('a malformed (non-UUIDv4) item id returns 400 before any DB lookup', async () => {
-    const res = await GET(getRequest('not-a-uuid'), {
-      params: Promise.resolve({ id: 'not-a-uuid' }),
-    });
-    expect(res.status).toBe(400);
-    const body = await res.json();
-    expect(body.error).toBe('Invalid item id.');
+    const res = await getSession('not-a-uuid');
+    await expectJsonError(res, 400, 'Invalid item id.');
   });
 
   // Task 17 retrofit: GET now verifies the item belongs to the calling
@@ -394,68 +393,36 @@ describe('GET /api/items/[id]/phone-session › photos and bad ids (1 of 2)', ()
   // otherwise be a cross-tenant read of another tenant's session status.
   it('a well-formed but nonexistent item id returns 404', async () => {
     const id = uuidv4();
-    const res = await GET(getRequest(id), { params: Promise.resolve({ id }) });
-    expect(res.status).toBe(404);
-    const body = await res.json();
-    expect(body.error).toBe('Not found.');
+    const res = await getSession(id);
+    await expectJsonError(res, 404, 'Not found.');
   });
 });
 
 describe('GET /api/items/[id]/phone-session › photos and bad ids (2 of 2)', () => {
-  setupGETApiItemsId();
+  usePhoneSessionTenant();
 
   it('an unexpected error is caught, logged, and returns 500', async () => {
     const id = insertClothingItem();
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const dbSpy = vi.spyOn(db, 'prepare').mockImplementationOnce(() => {
-      throw new Error('simulated db failure');
-    });
-
-    try {
-      const res = await GET(getRequest(id), { params: Promise.resolve({ id }) });
-      expect(res.status).toBe(500);
-      const body = await res.json();
-      expect(body.error).toBe('Internal server error.');
-      expect(errSpy).toHaveBeenCalledWith(
-        'GET /api/items/[id]/phone-session error:',
-        expect.any(Error),
-      );
-    } finally {
-      dbSpy.mockRestore();
-      errSpy.mockRestore();
-    }
+    await expectLoggedDbFailure(() => getSession(id), 'GET /api/items/[id]/phone-session error:');
   });
 });
 
-function setupDELETEApiItemsId() {
-  beforeEach(() => {
-    db.exec(
-      'DELETE FROM phone_pairing_tokens; DELETE FROM item_photos; DELETE FROM price_history; ' +
-      'DELETE FROM item_platforms; DELETE FROM clothing_details; DELETE FROM book_details; DELETE FROM items;',
-    );
-    currentTenant = createTestTenant();
-  });
-}
-
 describe('DELETE /api/items/[id]/phone-session › ending sessions', () => {
-  setupDELETEApiItemsId();
+  usePhoneSessionTenant();
 
   it('ends an active session: 204, and a subsequent GET reflects status ended', async () => {
     const id = insertClothingItem();
     const expiresAt = Date.now() + 15 * 60 * 1000;
     insertPairingToken(id, { status: 'active', expires_at: expiresAt, first_accessed_at: null });
 
-    const res = await DELETE(deleteRequest(id), { params: Promise.resolve({ id }) });
+    const res = await endSession(id);
     expect(res.status).toBe(204);
     const text = await res.text();
     expect(text).toBe('');
 
-    const activeCount = db
-      .prepare("SELECT COUNT(*) as cnt FROM phone_pairing_tokens WHERE item_id = ? AND status = 'active'")
-      .get(id) as { cnt: number };
-    expect(activeCount.cnt).toBe(0);
+    expect(activeTokenCount(id)).toBe(0);
 
-    const getRes = await GET(getRequest(id), { params: Promise.resolve({ id }) });
+    const getRes = await getSession(id);
     const getBody = await getRes.json();
     expect(getBody.status).toBe('ended');
   });
@@ -463,7 +430,7 @@ describe('DELETE /api/items/[id]/phone-session › ending sessions', () => {
   it('is idempotent: DELETE for an item with no active token still returns 204, not an error', async () => {
     const id = insertClothingItem();
 
-    const res = await DELETE(deleteRequest(id), { params: Promise.resolve({ id }) });
+    const res = await endSession(id);
     expect(res.status).toBe(204);
   });
 
@@ -471,24 +438,20 @@ describe('DELETE /api/items/[id]/phone-session › ending sessions', () => {
     const id = insertClothingItem();
     insertPairingToken(id, { status: 'active', expires_at: Date.now() + 15 * 60 * 1000 });
 
-    const res1 = await DELETE(deleteRequest(id), { params: Promise.resolve({ id }) });
+    const res1 = await endSession(id);
     expect(res1.status).toBe(204);
 
-    const res2 = await DELETE(deleteRequest(id), { params: Promise.resolve({ id }) });
+    const res2 = await endSession(id);
     expect(res2.status).toBe(204);
   });
 });
 
 describe('DELETE /api/items/[id]/phone-session › bad ids and errors', () => {
-  setupDELETEApiItemsId();
+  usePhoneSessionTenant();
 
   it('a malformed (non-UUIDv4) item id returns 400 before any DB lookup', async () => {
-    const res = await DELETE(deleteRequest('not-a-uuid'), {
-      params: Promise.resolve({ id: 'not-a-uuid' }),
-    });
-    expect(res.status).toBe(400);
-    const body = await res.json();
-    expect(body.error).toBe('Invalid item id.');
+    const res = await endSession('not-a-uuid');
+    await expectJsonError(res, 400, 'Invalid item id.');
   });
 
   // Task 17 retrofit: same ownership fold as GET above -- a well-formed id
@@ -497,31 +460,12 @@ describe('DELETE /api/items/[id]/phone-session › bad ids and errors', () => {
   // end) another tenant's pairing session via this route.
   it('a well-formed but nonexistent item id returns 404', async () => {
     const id = uuidv4();
-    const res = await DELETE(deleteRequest(id), { params: Promise.resolve({ id }) });
-    expect(res.status).toBe(404);
-    const body = await res.json();
-    expect(body.error).toBe('Not found.');
+    const res = await endSession(id);
+    await expectJsonError(res, 404, 'Not found.');
   });
 
   it('an unexpected error is caught, logged, and returns 500', async () => {
     const id = insertClothingItem();
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const dbSpy = vi.spyOn(db, 'prepare').mockImplementationOnce(() => {
-      throw new Error('simulated db failure');
-    });
-
-    try {
-      const res = await DELETE(deleteRequest(id), { params: Promise.resolve({ id }) });
-      expect(res.status).toBe(500);
-      const body = await res.json();
-      expect(body.error).toBe('Internal server error.');
-      expect(errSpy).toHaveBeenCalledWith(
-        'DELETE /api/items/[id]/phone-session error:',
-        expect.any(Error),
-      );
-    } finally {
-      dbSpy.mockRestore();
-      errSpy.mockRestore();
-    }
+    await expectLoggedDbFailure(() => endSession(id), 'DELETE /api/items/[id]/phone-session error:');
   });
 });

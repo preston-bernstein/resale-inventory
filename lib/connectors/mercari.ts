@@ -1,23 +1,23 @@
 import {
-  buildSessionHooks,
   fillClothingFields,
-  uploadSortedPhotos,
-  type SessionHooks,
   type PlaywrightPageLike,
 } from '@/lib/connectors/playwrightSession';
 import {
   asPage,
   buildPlaywrightConnector,
   pacedGuards,
+  LISTING_FORM_SELECTORS,
+  LISTING_CLOTHING_SELECTORS,
+  sellFormAction,
+  sessionHooksFor,
+  suspensionClassifier,
   type PlaywrightSite,
 } from '@/lib/connectors/playwrightConnector';
 import type { ClothingDetails, ElectronicsDetails } from '@/lib/types';
 import type {
   Connector,
   ListingInput,
-  CreateListingResult,
 } from '@/lib/connectors/types';
-import { buildListingDescription, formatPriceDollars } from '@/lib/connectors/listingContent';
 
 // Mercari connector. It drives Mercari through the shared Playwright module;
 // see playwrightConnector.ts for the 5 Connector methods, the guards and the
@@ -94,35 +94,7 @@ const MERCARI_SUSPENSION_PATTERNS: RegExp[] = [
   /violat(?:ed|ion)s?\s+of\s+(?:our|mercari'?s)\s+(?:terms|polic)/i,
 ];
 
-/**
- * Returns a short, non-secret classification reason if `pageContent`
- * matches a known Mercari suspension/restriction banner, or null otherwise
- * -- including for ambiguous/transient content (a timeout page, a generic
- * error, empty content), which must NEVER be classified as a suspension.
- */
-export function classifyMercariSuspension(pageContent: string): string | null {
-  if (!pageContent) {
-    return null;
-  }
-  const match = MERCARI_SUSPENSION_PATTERNS.find((pattern) => pattern.test(pageContent));
-  return match ? `mercari account restriction detected (matched pattern: ${match.source})` : null;
-}
-
-/**
- * Builds the SessionHooks passed to every withSession/validateSessionReadOnly
- * call this file makes -- delegates the actual validateSession/performLogin
- * composition (and the suspension check riding along with validateSession)
- * to playwrightSession.ts#buildSessionHooks, shared by every Playwright-
- * driven connector; only isAuthenticatedMercariSession/performMercariLogin/
- * classifyMercariSuspension are Mercari-specific.
- */
-function buildMercariSessionHooks(tenantId: string, connectionId: string): SessionHooks {
-  return buildSessionHooks(tenantId, connectionId, {
-    isAuthenticated: isAuthenticatedMercariSession,
-    performLogin: performMercariLogin,
-    classifySuspension: classifyMercariSuspension,
-  });
-}
+export const classifyMercariSuspension = suspensionClassifier('mercari', MERCARI_SUSPENSION_PATTERNS);
 
 // ---------------------------------------------------------------------------
 // Listing content helpers
@@ -138,11 +110,7 @@ function buildMercariSessionHooks(tenantId: string, connectionId: string): Sessi
  */
 async function fillCategoryFields(page: PlaywrightPageLike, input: ListingInput): Promise<void> {
   if (input.category === 'clothing') {
-    await fillClothingFields(page, input.details as ClothingDetails, {
-      brand: '[data-testid="listing-brand-input"]',
-      size: '[data-testid="listing-size-input"]',
-      color: '[data-testid="listing-color-input"]',
-    });
+    await fillClothingFields(page, input.details as ClothingDetails, LISTING_CLOTHING_SELECTORS);
     return;
   }
 
@@ -164,16 +132,6 @@ async function fillCategoryFields(page: PlaywrightPageLike, input: ListingInput)
 async function fillElectronicsFields(page: PlaywrightPageLike, details: ElectronicsDetails): Promise<void> {
   await page.fill('[data-testid="listing-brand-input"]', details.brand);
   await page.fill('[data-testid="listing-model-input"]', details.model);
-}
-
-/**
- * Uploads listing photos -- delegates the sort/path-extraction/
- * setInputFiles plumbing to playwrightSession.ts#uploadSortedPhotos,
- * shared by every photo-uploading connector; only the selector is
- * Mercari-specific.
- */
-async function uploadListingPhotos(page: PlaywrightPageLike, photos: ListingInput['photos']): Promise<void> {
-  await uploadSortedPhotos(page, photos, '[data-testid="listing-photo-upload-input"]');
 }
 
 /**
@@ -199,52 +157,26 @@ function listingEditPageUrl(externalListingId: string): string {
 // Connector methods
 // ---------------------------------------------------------------------------
 
-async function createListingAction(page: PlaywrightPageLike, input: ListingInput): Promise<CreateListingResult> {
-  // 1. Navigate to Mercari's "Sell"/create-listing form -- the only page
-  //    this action ever visits besides the post-submit confirmation
-  //    redirect; it never enumerates the seller's full item index as a
-  //    side effect.
-  await page.goto(`${MERCARI_BASE_URL}/sell/`);
-
-  // 2. Fill listing fields using VALUE-based locators only -- title/
-  //    description/price values are passed as fill() arguments, never
-  //    interpolated into a selector string.
-  await page.fill('[data-testid="listing-title-input"]', input.title);
-  await page.fill('[data-testid="listing-description-input"]', buildListingDescription(input));
-  await page.fill('[data-testid="listing-price-input"]', formatPriceDollars(input.priceCents));
-
-  // 3. Category-specific fields (size/brand for clothing, brand/model for
-  //    electronics, category for books).
-  await fillCategoryFields(page, input);
-
-  // 4. Photos -- Mercari requires at least one image.
-  await uploadListingPhotos(page, input.photos);
-
-  // 5. Submit.
-  await page.click('[data-testid="list-item-submit-button"]');
-  await page.waitForURL(/\/item\//).catch(() => undefined);
-
-  // 6. Extract the new listing id from the resulting URL. Falls back to
-  //    this app's own itemId only if the URL couldn't be parsed -- a
-  //    best-effort safety net, not the expected path.
-  const externalListingId = extractListingIdFromUrl(page.url()) ?? input.itemId;
-
-  return { externalListingId };
-}
+const createListingAction = sellFormAction({
+  createUrl: `${MERCARI_BASE_URL}/sell/`,
+  inputPrefix: 'listing',
+  fillDetails: fillCategoryFields,
+  photoInput: '[data-testid="listing-photo-upload-input"]',
+  submitButton: '[data-testid="list-item-submit-button"]',
+  createdUrl: /\/item\//,
+  extractListingId: extractListingIdFromUrl,
+});
 
 const SITE: PlaywrightSite = {
   platform: 'mercari',
-  buildHooks: buildMercariSessionHooks,
+  buildHooks: sessionHooksFor({
+    isAuthenticated: isAuthenticatedMercariSession,
+    performLogin: performMercariLogin,
+    classifySuspension: classifyMercariSuspension,
+  }),
   detailPageUrl: listingPageUrl,
   editPageUrl: listingEditPageUrl,
-  selectors: {
-    notFound: '[data-testid="item-not-found"]',
-    titleInput: '[data-testid="listing-title-input"]',
-    priceInput: '[data-testid="listing-price-input"]',
-    saveButton: '[data-testid="listing-save-button"]',
-    markSoldButton: '[data-testid="listing-mark-as-sold-button"]',
-    delistButton: '[data-testid="listing-delist-button"]',
-  },
+  selectors: { ...LISTING_FORM_SELECTORS, notFound: '[data-testid="item-not-found"]' },
 };
 
 /**

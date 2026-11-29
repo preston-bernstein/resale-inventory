@@ -7,7 +7,8 @@ import db from '@/lib/db';
 import { PHOTOS_ROOT } from '@/lib/photos';
 import { POST } from '@/app/api/items/[id]/photos/route';
 import { createToken } from '@/lib/pairingToken';
-import { TINY_PNG_BASE64, fileFromBytes, getCurrentTenant, insertBookItem, insertClothingItem, jpegBytes, notAnImageFile, photoRowCount, photosUrl, pngBytes, tinyPngFile, uploadRequest, usePhotoTenant, webpBytes } from './photoFixtures';
+import { TINY_PNG_BASE64, fileFromBytes, getCurrentTenant, insertBookItem, insertClothingItem, jpegBytes, notAnImageFile, photoRowCount, photosUrl, pngBytes, seedPhoto, tinyPngFile, uploadFiles, usePhotoTenant, webpBytes } from './photoFixtures';
+import { expectJsonError, muteConsoleError } from './routeAssertions';
 
 vi.mock('uuid', async (importOriginal) => {
   const actual = await importOriginal<typeof import('uuid')>();
@@ -57,7 +58,7 @@ describe('/api/items/[id]/photos › uploads', () => {
   describe('POST (upload)', () => {
     it('successful upload returns the new photo(s) in the response, 201', async () => {
       const id = insertClothingItem();
-      const res = await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
+      const res = await uploadFiles(id);
       expect(res.status).toBe(201);
       const body = await res.json();
       expect(body.photos).toHaveLength(1);
@@ -74,10 +75,7 @@ describe('/api/items/[id]/photos › uploads', () => {
 
     it('assigns increasing sort_order across multiple files in one upload', async () => {
       const id = insertClothingItem();
-      const res = await POST(
-        uploadRequest(id, [tinyPngFile('a.png'), tinyPngFile('b.png'), tinyPngFile('c.png')]),
-        { params: Promise.resolve({ id }) },
-      );
+      const res = await uploadFiles(id, [tinyPngFile('a.png'), tinyPngFile('b.png'), tinyPngFile('c.png')]);
       expect(res.status).toBe(201);
       const body = await res.json();
       expect(body.photos).toHaveLength(3);
@@ -86,8 +84,8 @@ describe('/api/items/[id]/photos › uploads', () => {
 
     it('assigns continuing sort_order on a second upload after an existing photo', async () => {
       const id = insertClothingItem();
-      await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
-      const res2 = await POST(uploadRequest(id, [tinyPngFile('second.png')]), { params: Promise.resolve({ id }) });
+      await uploadFiles(id);
+      const res2 = await uploadFiles(id, [tinyPngFile('second.png')]);
       expect(res2.status).toBe(201);
       const body2 = await res2.json();
       expect(body2.photos).toHaveLength(2);
@@ -102,19 +100,13 @@ describe('/api/items/[id]/photos › upload errors (1 of 2)', () => {
   describe('POST (upload)', () => {
     it('upload to a non-existent item returns 404', async () => {
       const id = uuidv4();
-      const res = await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
-      expect(res.status).toBe(404);
-      const body = await res.json();
-      expect(body.error).toMatch(/Not found/);
+      const res = await uploadFiles(id);
+      await expectJsonError(res, 404, /Not found/);
     });
 
     it('upload to a non-UUIDv4 item id returns 400 before any DB lookup', async () => {
-      const res = await POST(uploadRequest('not-a-uuid', [tinyPngFile()]), {
-        params: Promise.resolve({ id: 'not-a-uuid' }),
-      });
-      expect(res.status).toBe(400);
-      const body = await res.json();
-      expect(body.error).toMatch(/Invalid item id/);
+      const res = await uploadFiles('not-a-uuid');
+      await expectJsonError(res, 400, /Invalid item id/);
     });
   });
 });
@@ -125,10 +117,8 @@ describe('/api/items/[id]/photos › upload errors (2 of 2)', () => {
   describe('POST (upload)', () => {
     it('upload to a BOOK item is rejected 422 — photos are clothing-only per route logic', async () => {
       const id = insertBookItem();
-      const res = await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
-      expect(res.status).toBe(422);
-      const body = await res.json();
-      expect(body.error).toMatch(/not supported for category 'book'/);
+      const res = await uploadFiles(id);
+      await expectJsonError(res, 422, /not supported for category 'book'/);
 
       // Confirm no row was written for the rejected book upload.
       expect(photoRowCount(id)).toBe(0);
@@ -143,9 +133,7 @@ describe('/api/items/[id]/photos › upload errors (2 of 2)', () => {
         headers: { Cookie: getCurrentTenant().cookieHeader },
       });
       const res = await POST(req, { params: Promise.resolve({ id }) });
-      expect(res.status).toBe(400);
-      const body = await res.json();
-      expect(body.error).toMatch(/No files provided/);
+      await expectJsonError(res, 400, /No files provided/);
     });
   });
 });
@@ -158,18 +146,14 @@ describe('/api/items/[id]/photos › type checks', () => {
       const id = insertClothingItem();
       const bytes = Buffer.from(TINY_PNG_BASE64, 'base64');
       const file = new File([bytes], 'file.gif', { type: 'image/gif' });
-      const res = await POST(uploadRequest(id, [file]), { params: Promise.resolve({ id }) });
-      expect(res.status).toBe(422);
-      const body = await res.json();
-      expect(body.error).toMatch(/not a valid image/);
+      const res = await uploadFiles(id, [file]);
+      await expectJsonError(res, 422, /not a valid image/);
     });
 
     it('a file with image/png content-type but bytes that fail the magic-byte sniff is rejected, 422', async () => {
       const id = insertClothingItem();
-      const res = await POST(uploadRequest(id, [notAnImageFile()]), { params: Promise.resolve({ id }) });
-      expect(res.status).toBe(422);
-      const body = await res.json();
-      expect(body.error).toMatch(/not a valid image/);
+      const res = await uploadFiles(id, [notAnImageFile()]);
+      await expectJsonError(res, 422, /not a valid image/);
     });
   });
 });
@@ -190,7 +174,7 @@ describe('/api/items/[id]/photos › image sniffing (1 of 3)', () => {
     it('JPEG magic bytes (FF D8 FF) are accepted and produce a .jpg-mapped photo', async () => {
       const id = insertClothingItem();
       const file = fileFromBytes(jpegBytes(), 'photo.jpg', 'image/jpeg');
-      const res = await POST(uploadRequest(id, [file]), { params: Promise.resolve({ id }) });
+      const res = await uploadFiles(id, [file]);
       expect(res.status).toBe(201);
       const body = await res.json();
       expect(body.photos[0].path).toMatch(/\.jpg$/);
@@ -199,16 +183,14 @@ describe('/api/items/[id]/photos › image sniffing (1 of 3)', () => {
     it('JPEG sniff rejects bytes with only byte[0] wrong (near miss)', async () => {
       const id = insertClothingItem();
       const file = fileFromBytes(jpegBytes({ index: 0, value: 0x00 }), 'photo.jpg', 'image/jpeg');
-      const res = await POST(uploadRequest(id, [file]), { params: Promise.resolve({ id }) });
-      expect(res.status).toBe(422);
-      const body = await res.json();
-      expect(body.error).toBe('File is not a valid image.');
+      const res = await uploadFiles(id, [file]);
+      await expectJsonError(res, 422, 'File is not a valid image.');
     });
 
     it('JPEG sniff rejects bytes with only byte[1] wrong (near miss)', async () => {
       const id = insertClothingItem();
       const file = fileFromBytes(jpegBytes({ index: 1, value: 0x00 }), 'photo.jpg', 'image/jpeg');
-      const res = await POST(uploadRequest(id, [file]), { params: Promise.resolve({ id }) });
+      const res = await uploadFiles(id, [file]);
       expect(res.status).toBe(422);
     });
   });
@@ -221,28 +203,28 @@ describe('/api/items/[id]/photos › image sniffing (2 of 3)', () => {
     it('JPEG sniff rejects bytes with only byte[2] wrong (near miss)', async () => {
       const id = insertClothingItem();
       const file = fileFromBytes(jpegBytes({ index: 2, value: 0x00 }), 'photo.jpg', 'image/jpeg');
-      const res = await POST(uploadRequest(id, [file]), { params: Promise.resolve({ id }) });
+      const res = await uploadFiles(id, [file]);
       expect(res.status).toBe(422);
     });
 
     it('PNG sniff rejects bytes with only byte[0] wrong (near miss)', async () => {
       const id = insertClothingItem();
       const file = fileFromBytes(pngBytes({ index: 0, value: 0x00 }), 'photo.png', 'image/png');
-      const res = await POST(uploadRequest(id, [file]), { params: Promise.resolve({ id }) });
+      const res = await uploadFiles(id, [file]);
       expect(res.status).toBe(422);
     });
 
     it('PNG sniff rejects bytes with only byte[1] wrong (near miss)', async () => {
       const id = insertClothingItem();
       const file = fileFromBytes(pngBytes({ index: 1, value: 0x00 }), 'photo.png', 'image/png');
-      const res = await POST(uploadRequest(id, [file]), { params: Promise.resolve({ id }) });
+      const res = await uploadFiles(id, [file]);
       expect(res.status).toBe(422);
     });
 
     it('WEBP magic bytes (RIFF....WEBP, exactly 12 bytes — the length boundary) are accepted', async () => {
       const id = insertClothingItem();
       const file = fileFromBytes(webpBytes(), 'photo.webp', 'image/webp');
-      const res = await POST(uploadRequest(id, [file]), { params: Promise.resolve({ id }) });
+      const res = await uploadFiles(id, [file]);
       expect(res.status).toBe(201);
       const body = await res.json();
       expect(body.photos[0].path).toMatch(/\.webp$/);
@@ -266,10 +248,8 @@ describe('/api/items/[id]/photos › image sniffing (3 of 3)', () => {
     ] as const)('WEBP sniff rejects bytes with only byte[%i] wrong (near miss)', async (index, value) => {
       const id = insertClothingItem();
       const file = fileFromBytes(webpBytes({ index, value }), 'photo.webp', 'image/webp');
-      const res = await POST(uploadRequest(id, [file]), { params: Promise.resolve({ id }) });
-      expect(res.status).toBe(422);
-      const body = await res.json();
-      expect(body.error).toBe('File is not a valid image.');
+      const res = await uploadFiles(id, [file]);
+      await expectJsonError(res, 422, 'File is not a valid image.');
     });
   });
 });
@@ -289,9 +269,7 @@ describe('/api/items/[id]/photos › form parsing and size caps (1 of 2)', () =>
         body: 'this is not valid multipart body data',
       });
       const res = await POST(req, { params: Promise.resolve({ id }) });
-      expect(res.status).toBe(400);
-      const body = await res.json();
-      expect(body.error).toBe('Invalid multipart form data.');
+      await expectJsonError(res, 400, 'Invalid multipart form data.');
     });
 
     it('non-File entries under the "files" form field are filtered out, not treated as files', async () => {
@@ -331,7 +309,7 @@ describe('/api/items/[id]/photos › form parsing and size caps (2 of 2)', () =>
       // before the bytes are ever read) passes, isolating the SECOND check
       // (buffer.length > MAX, after `await file.arrayBuffer()`).
       Object.defineProperty(file, 'size', { value: 100 });
-      const res = await POST(uploadRequest(id, [file]), { params: Promise.resolve({ id }) });
+      const res = await uploadFiles(id, [file]);
       expect(res.status).toBe(413);
       const text = await res.text();
       expect(text).toBe('File too large');
@@ -349,10 +327,8 @@ describe('/api/items/[id]/photos › upload failures (1 of 2)', () => {
       const prepareSpy = failPhotoRowInsert();
 
       try {
-        const res = await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
-        expect(res.status).toBe(500);
-        const body = await res.json();
-        expect(body.error).toBe('Internal server error.');
+        const res = await uploadFiles(id);
+        await expectJsonError(res, 500, 'Internal server error.');
       } finally {
         prepareSpy.mockRestore();
         writes.spy.mockRestore();
@@ -381,7 +357,7 @@ describe('/api/items/[id]/photos › upload failures (2 of 2)', () => {
       // uuidv4()+a fixed extension, never user input) but is exactly the
       // scenario this defense-in-depth check guards against.
       const id = insertClothingItem();
-      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const errSpy = muteConsoleError();
       // First uuidv4() call is the DB row's `photoId` — irrelevant to the
       // escape, must stay a real id. Second call is the filename component
       // and is what needs to be malicious for the containment check to
@@ -389,10 +365,8 @@ describe('/api/items/[id]/photos › upload failures (2 of 2)', () => {
       mockNextUuids(uuidv4(), '../../escaped');
 
       try {
-        const res = await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
-        expect(res.status).toBe(500);
-        const body = await res.json();
-        expect(body.error).toBe('Internal server error.');
+        const res = await uploadFiles(id);
+        await expectJsonError(res, 500, 'Internal server error.');
         expect(errSpy).toHaveBeenCalledWith('POST /api/items/[id]/photos error:', expect.any(Error));
       } finally {
         errSpy.mockRestore();
@@ -411,7 +385,7 @@ describe('/api/items/[id]/photos › upload failures (2 of 2)', () => {
       // bytes, so this covers that branch precisely.
       Buffer.from([0x89, 0x50, 0x4e, 0x47]).copy(big, 0);
       const file = new File([big], 'huge.png', { type: 'image/png' });
-      const res = await POST(uploadRequest(id, [file]), { params: Promise.resolve({ id }) });
+      const res = await uploadFiles(id, [file]);
       expect(res.status).toBe(413);
     });
   });
@@ -424,27 +398,19 @@ describe('/api/items/[id]/photos › photo cap', () => {
     it('exceeding MAX_PHOTOS_PER_ITEM (20) is rejected, 422', async () => {
       const id = insertClothingItem();
       // Seed 20 existing photo rows directly (cheaper than 20 real uploads).
-      const insert = db.prepare(
-        'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-      );
-      for (let i = 1; i <= 20; i++) {
-        insert.run(uuidv4(), id, `${id}/existing-${i}.png`, i, getCurrentTenant().tenantId);
+            for (let i = 1; i <= 20; i++) {
+        seedPhoto(id, `${id}/existing-${i}.png`, i);
       }
-      const res = await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
-      expect(res.status).toBe(422);
-      const body = await res.json();
-      expect(body.error).toMatch(/Photo limit exceeded/);
+      const res = await uploadFiles(id);
+      await expectJsonError(res, 422, /Photo limit exceeded/);
     });
 
     it('upload exactly filling the 20-photo cap succeeds', async () => {
       const id = insertClothingItem();
-      const insert = db.prepare(
-        'INSERT INTO item_photos (id, item_id, path, sort_order, tenant_id) VALUES (?, ?, ?, ?, ?)',
-      );
-      for (let i = 1; i <= 19; i++) {
-        insert.run(uuidv4(), id, `${id}/existing-${i}.png`, i, getCurrentTenant().tenantId);
+            for (let i = 1; i <= 19; i++) {
+        seedPhoto(id, `${id}/existing-${i}.png`, i);
       }
-      const res = await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
+      const res = await uploadFiles(id);
       expect(res.status).toBe(201);
       const body = await res.json();
       expect(body.photos).toHaveLength(20);
@@ -452,7 +418,7 @@ describe('/api/items/[id]/photos › photo cap', () => {
 
     it('written file actually lands on disk under data/photos/<item_id>/', async () => {
       const id = insertClothingItem();
-      const res = await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
+      const res = await uploadFiles(id);
       const body = await res.json();
       const relPath = body.photos[0].path as string;
       const full = path.join(PHOTOS_ROOT, relPath);
@@ -475,9 +441,7 @@ describe('/api/items/[id]/photos › pairing tokens (1 of 3)', () => {
     it('upload with a valid pairing token matching the item id succeeds, 201', async () => {
       const id = insertClothingItem();
       const { token } = createToken(id);
-      const res = await POST(uploadRequest(id, [tinyPngFile()], { 'X-Pairing-Token': token }), {
-        params: Promise.resolve({ id }),
-      });
+      const res = await uploadFiles(id, [tinyPngFile()], { 'X-Pairing-Token': token });
       expect(res.status).toBe(201);
       const body = await res.json();
       expect(body.photos).toHaveLength(1);
@@ -488,13 +452,8 @@ describe('/api/items/[id]/photos › pairing tokens (1 of 3)', () => {
 
     it('upload with a malformed/unknown pairing token is rejected, 401, and no row is written', async () => {
       const id = insertClothingItem();
-      const res = await POST(
-        uploadRequest(id, [tinyPngFile()], { 'X-Pairing-Token': 'not-a-real-token' }),
-        { params: Promise.resolve({ id }) },
-      );
-      expect(res.status).toBe(401);
-      const body = await res.json();
-      expect(body.error).toBe('Invalid or expired pairing token.');
+      const res = await uploadFiles(id, [tinyPngFile()], { 'X-Pairing-Token': 'not-a-real-token' });
+      await expectJsonError(res, 401, 'Invalid or expired pairing token.');
 
       expect(photoRowCount(id)).toBe(0);
     });
@@ -515,12 +474,8 @@ describe('/api/items/[id]/photos › pairing tokens (2 of 3)', () => {
       db.prepare(
         'UPDATE phone_pairing_tokens SET created_at = ?, expires_at = ? WHERE item_id = ?',
       ).run(Date.now() - 10_000, Date.now() - 1000, id);
-      const res = await POST(uploadRequest(id, [tinyPngFile()], { 'X-Pairing-Token': token }), {
-        params: Promise.resolve({ id }),
-      });
-      expect(res.status).toBe(401);
-      const body = await res.json();
-      expect(body.error).toBe('Invalid or expired pairing token.');
+      const res = await uploadFiles(id, [tinyPngFile()], { 'X-Pairing-Token': token });
+      await expectJsonError(res, 401, 'Invalid or expired pairing token.');
     });
 
     it('upload with a token that resolves but belongs to a different item is rejected, 401 (cross-item defense)', async () => {
@@ -529,12 +484,8 @@ describe('/api/items/[id]/photos › pairing tokens (2 of 3)', () => {
       const { token } = createToken(idA);
 
       // Token is valid for idA but the request targets idB's URL.
-      const res = await POST(uploadRequest(idB, [tinyPngFile()], { 'X-Pairing-Token': token }), {
-        params: Promise.resolve({ id: idB }),
-      });
-      expect(res.status).toBe(401);
-      const body = await res.json();
-      expect(body.error).toBe('Invalid or expired pairing token.');
+      const res = await uploadFiles(idB, [tinyPngFile()], { 'X-Pairing-Token': token });
+      await expectJsonError(res, 401, 'Invalid or expired pairing token.');
 
       expect(photoRowCount(idB)).toBe(0);
     });
@@ -547,7 +498,7 @@ describe('/api/items/[id]/photos › pairing tokens (3 of 3)', () => {
   describe('POST (upload)', () => {
     it('upload with no X-Pairing-Token header behaves exactly as before (no regression)', async () => {
       const id = insertClothingItem();
-      const res = await POST(uploadRequest(id, [tinyPngFile()]), { params: Promise.resolve({ id }) });
+      const res = await uploadFiles(id);
       expect(res.status).toBe(201);
       const body = await res.json();
       expect(body.photos).toHaveLength(1);

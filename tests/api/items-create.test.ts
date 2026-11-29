@@ -2,17 +2,17 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { POST } from '@/app/api/items/route';
 import db from '@/lib/db';
 import { insertBookItem, postRequest, validBook, validClothing, validElectronics, useFreshTenant } from './itemFixtures';
+import { openLibraryBook, stubFetchJson } from '@/lib/__tests__/openLibraryStubs';
+import { expectJsonBody, expectJsonError } from './routeAssertions';
 
-function stubFoundResponse(payload: Record<string, unknown>) {
-  const bytes = new TextEncoder().encode(JSON.stringify(payload));
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(bytes);
-      controller.close();
-    },
-  });
-  vi.mocked(fetch).mockResolvedValue({ ok: true, body: stream } as unknown as Response);
-}
+/** Request body for a book that relies on the ISBN lookup for its title, author and publisher. */
+const LOOKUP_ONLY_BOOK = {
+  category: 'book',
+  isbn: '9780306406157',
+  condition: 'Good',
+  acquisition_cost: 1000,
+  acquisition_date: '2024-01-01',
+};
 
 function setupISBNLookupPathFetch() {
   beforeEach(() => {
@@ -28,8 +28,7 @@ describe('POST /api/items › creating items', () => {
 
   it('creates a book item successfully → 201, flat row shape, status Unlisted', async () => {
     const res = await POST(postRequest(validBook()));
-    expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = await expectJsonBody(res, 201);
     expect(body.id).toBeTruthy();
     expect(body.category).toBe('book');
     expect(body.title).toBe('The Great Gatsby');
@@ -43,8 +42,7 @@ describe('POST /api/items › creating items', () => {
 
   it('creates a clothing item successfully → 201, flat row shape, status Unlisted', async () => {
     const res = await POST(postRequest(validClothing()));
-    expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = await expectJsonBody(res, 201);
     expect(body.id).toBeTruthy();
     expect(body.category).toBe('clothing');
     expect(body.title).toBe('Denim Jacket');
@@ -56,8 +54,7 @@ describe('POST /api/items › creating items', () => {
 
   it('creates an electronics item successfully → 201, flat row shape, status Unlisted', async () => {
     const res = await POST(postRequest(validElectronics()));
-    expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = await expectJsonBody(res, 201);
     expect(body.id).toBeTruthy();
     expect(body.category).toBe('electronics');
     expect(body.title).toBe('Apple MacBook Pro');
@@ -73,9 +70,7 @@ describe('POST /api/items › bad requests', () => {
 
   it('invalid JSON body → 400', async () => {
     const res = await POST(postRequest('{not valid json'));
-    expect(res.status).toBe(400);
-    const body = await res.json();
-    expect(body.error).toBe('Invalid JSON body.');
+    await expectJsonError(res, 400, 'Invalid JSON body.');
   });
 
   it('internal server error is returned as 500 with a generic message when a DB write fails unexpectedly', async () => {
@@ -89,9 +84,7 @@ describe('POST /api/items › bad requests', () => {
     });
 
     const res = await POST(postRequest(validClothing()));
-    expect(res.status).toBe(500);
-    const body = await res.json();
-    expect(body.error).toBe('Internal server error.');
+    await expectJsonError(res, 500, 'Internal server error.');
     expect(errorSpy).toHaveBeenCalledWith('POST /api/items error:', expect.any(Error));
 
     prepareSpy.mockRestore();
@@ -138,15 +131,13 @@ describe('POST /api/items › title and author', () => {
 
   it('title exactly matching the literal string "Stryker was here!" round-trips correctly', async () => {
     const res = await POST(postRequest(validBook({ title: 'Stryker was here!' })));
-    expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = await expectJsonBody(res, 201);
     expect(body.title).toBe('Stryker was here!');
   });
 
   it('title with surrounding whitespace is trimmed', async () => {
     const res = await POST(postRequest(validBook({ title: '  The Great Gatsby  ' })));
-    expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = await expectJsonBody(res, 201);
     expect(body.title).toBe('The Great Gatsby');
   });
 
@@ -163,37 +154,32 @@ describe('POST /api/items › author and publisher', () => {
 
   it('author exactly matching the literal string "Stryker was here!" round-trips correctly', async () => {
     const res = await POST(postRequest(validBook({ author: 'Stryker was here!' })));
-    expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = await expectJsonBody(res, 201);
     expect(body.author).toBe('Stryker was here!');
   });
 
   it('author with surrounding whitespace is trimmed', async () => {
     const res = await POST(postRequest(validBook({ author: '  Jane Austen  ' })));
-    expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = await expectJsonBody(res, 201);
     expect(body.author).toBe('Jane Austen');
   });
 
   it('publisher exactly matching the literal string "Stryker was here!" round-trips correctly', async () => {
     const res = await POST(postRequest(validBook({ publisher: 'Stryker was here!' })));
-    expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = await expectJsonBody(res, 201);
     expect(body.publisher).toBe('Stryker was here!');
   });
 
   it('publisher with surrounding whitespace is trimmed', async () => {
     const res = await POST(postRequest(validBook({ publisher: '  Scribner  ' })));
-    expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = await expectJsonBody(res, 201);
     expect(body.publisher).toBe('Scribner');
   });
 
   it('book with no publisher and no isbn creates successfully with publisher null', async () => {
     const { publisher, ...rest } = validBook();
     const res = await POST(postRequest(rest));
-    expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = await expectJsonBody(res, 201);
     expect(body.publisher).toBeNull();
   });
 });
@@ -225,15 +211,13 @@ describe('POST /api/items › acquisition cost', () => {
 
   it('acquisition_cost of exactly 0 is a valid boundary value', async () => {
     const res = await POST(postRequest(validBook({ acquisition_cost: 0 })));
-    expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = await expectJsonBody(res, 201);
     expect(body.acquisition_cost).toBe(0);
   });
 
   it('acquisition_cost of exactly 100,000,000 is a valid upper-boundary value', async () => {
     const res = await POST(postRequest(validBook({ acquisition_cost: 100_000_000 })));
-    expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = await expectJsonBody(res, 201);
     expect(body.acquisition_cost).toBe(100_000_000);
   });
 
@@ -287,9 +271,7 @@ describe('POST /api/items › ISBN format', () => {
 
   it('invalid ISBN format → 422 "Invalid ISBN format."', async () => {
     const res = await POST(postRequest(validBook({ isbn: 'not-an-isbn' })));
-    expect(res.status).toBe(422);
-    const body = await res.json();
-    expect(body.error).toBe('Invalid ISBN format.');
+    await expectJsonError(res, 422, 'Invalid ISBN format.');
   });
 });
 
@@ -300,25 +282,12 @@ describe('POST /api/items › ISBN lookup defaults (1 of 3)', () => {
     setupISBNLookupPathFetch();
 
     it('found lookup supplies title/author/publisher defaults when omitted from body', async () => {
-      stubFoundResponse({
-        'ISBN:9780306406157': {
-          title: 'On Being a Scientist',
-          authors: [{ name: 'Committee on Science' }],
-          publishers: [{ name: 'National Academies Press' }],
-        },
-      });
+      stubFetchJson(openLibraryBook('9780306406157', 'On Being a Scientist', 'Committee on Science', 'National Academies Press'));
 
       const res = await POST(
-        postRequest({
-          category: 'book',
-          isbn: '9780306406157',
-          condition: 'Good',
-          acquisition_cost: 1000,
-          acquisition_date: '2024-01-01',
-        }),
+        postRequest(LOOKUP_ONLY_BOOK),
       );
-      expect(res.status).toBe(201);
-      const body = await res.json();
+      const body = await expectJsonBody(res, 201);
       expect(body.title).toBe('On Being a Scientist');
       expect(body.author).toBe('Committee on Science');
       expect(body.publisher).toBe('National Academies Press');
@@ -334,42 +303,22 @@ describe('POST /api/items › ISBN lookup defaults (2 of 3)', () => {
     setupISBNLookupPathFetch();
 
     it('found lookup trims whitespace from provider-supplied title/author/publisher', async () => {
-      stubFoundResponse({
-        'ISBN:9780306406157': {
-          title: '  On Being a Scientist  ',
-          authors: [{ name: '  Committee on Science  ' }],
-          publishers: [{ name: '  National Academies Press  ' }],
-        },
-      });
+      stubFetchJson(openLibraryBook('9780306406157', '  On Being a Scientist  ', '  Committee on Science  ', '  National Academies Press  '));
 
       const res = await POST(
-        postRequest({
-          category: 'book',
-          isbn: '9780306406157',
-          condition: 'Good',
-          acquisition_cost: 1000,
-          acquisition_date: '2024-01-01',
-        }),
+        postRequest(LOOKUP_ONLY_BOOK),
       );
-      expect(res.status).toBe(201);
-      const body = await res.json();
+      const body = await expectJsonBody(res, 201);
       expect(body.title).toBe('On Being a Scientist');
       expect(body.author).toBe('Committee on Science');
       expect(body.publisher).toBe('National Academies Press');
     });
 
     it('whitespace-only publisher falls back to the ISBN lookup publisher instead of being treated as provided', async () => {
-      stubFoundResponse({
-        'ISBN:9780306406157': {
-          title: 'Ignored (body already has a title)',
-          authors: [{ name: 'Ignored (body already has an author)' }],
-          publishers: [{ name: 'Lookup Publisher' }],
-        },
-      });
+      stubFetchJson(openLibraryBook('9780306406157', 'Ignored (body already has a title)', 'Ignored (body already has an author)', 'Lookup Publisher'));
 
       const res = await POST(postRequest(validBook({ isbn: '9780306406157', publisher: '   ' })));
-      expect(res.status).toBe(201);
-      const body = await res.json();
+      const body = await expectJsonBody(res, 201);
       expect(body.publisher).toBe('Lookup Publisher');
     });
   });
@@ -382,7 +331,7 @@ describe('POST /api/items › ISBN lookup defaults (3 of 3)', () => {
     setupISBNLookupPathFetch();
 
     it('a non-uniqueness DB error while inserting a book is a 500, not mistaken for a duplicate ISBN', async () => {
-      stubFoundResponse({}); // lookup result is irrelevant
+      stubFetchJson({}); // lookup result is irrelevant
 
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
       const realPrepare = db.prepare.bind(db);
@@ -394,26 +343,17 @@ describe('POST /api/items › ISBN lookup defaults (3 of 3)', () => {
       });
 
       const res = await POST(postRequest(validBook({ isbn: '9780306406157' })));
-      expect(res.status).toBe(500);
-      const body = await res.json();
-      expect(body.error).toBe('Internal server error.');
+      await expectJsonError(res, 500, 'Internal server error.');
 
       prepareSpy.mockRestore();
       errorSpy.mockRestore();
     });
 
     it('whitespace-only author falls back to the ISBN lookup author instead of failing validation', async () => {
-      stubFoundResponse({
-        'ISBN:9780306406157': {
-          title: 'Ignored (body already has a title)',
-          authors: [{ name: 'Committee on Science' }],
-          publishers: [{ name: 'Publisher X' }],
-        },
-      });
+      stubFetchJson(openLibraryBook('9780306406157', 'Ignored (body already has a title)', 'Committee on Science', 'Publisher X'));
 
       const res = await POST(postRequest(validBook({ isbn: '9780306406157', author: '   ' })));
-      expect(res.status).toBe(201);
-      const body = await res.json();
+      const body = await expectJsonBody(res, 201);
       expect(body.author).toBe('Committee on Science');
     });
   });
@@ -427,23 +367,21 @@ describe('POST /api/items › ISBN omitted', () => {
 
     it('isbn explicitly null is treated the same as omitted (no lookup performed)', async () => {
       const res = await POST(postRequest(validBook({ isbn: null })));
-      expect(res.status).toBe(201);
-      const body = await res.json();
+      const body = await expectJsonBody(res, 201);
       expect(body.isbn).toBeNull();
       expect(vi.mocked(fetch)).not.toHaveBeenCalled();
     });
 
     it('isbn explicitly empty string is treated the same as omitted (no lookup performed)', async () => {
       const res = await POST(postRequest(validBook({ isbn: '' })));
-      expect(res.status).toBe(201);
-      const body = await res.json();
+      const body = await expectJsonBody(res, 201);
       expect(body.isbn).toBeNull();
       expect(vi.mocked(fetch)).not.toHaveBeenCalled();
     });
 
     it('duplicate ISBN race (pre-check misses it) is still caught by the UNIQUE constraint → 409', async () => {
       insertBookItem({ isbn: '9780306406157' });
-      stubFoundResponse({}); // lookup result is irrelevant to the duplicate check
+      stubFetchJson({}); // lookup result is irrelevant to the duplicate check
 
       const realPrepare = db.prepare.bind(db);
       const prepareSpy = vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
@@ -454,9 +392,7 @@ describe('POST /api/items › ISBN omitted', () => {
       });
 
       const res = await POST(postRequest(validBook({ isbn: '9780306406157' })));
-      expect(res.status).toBe(409);
-      const body = await res.json();
-      expect(body.error).toBe('ISBN already exists.');
+      await expectJsonError(res, 409, 'ISBN already exists.');
 
       prepareSpy.mockRestore();
     });
@@ -470,11 +406,10 @@ describe('POST /api/items › ISBN lookup failures', () => {
     setupISBNLookupPathFetch();
 
     it('not-found lookup does not block creation when title/author supplied manually (FR3/AC11)', async () => {
-      stubFoundResponse({}); // no matching key → not-found
+      stubFetchJson({}); // no matching key → not-found
 
       const res = await POST(postRequest(validBook({ isbn: '9780306406157' })));
-      expect(res.status).toBe(201);
-      const body = await res.json();
+      const body = await expectJsonBody(res, 201);
       expect(body.title).toBe('The Great Gatsby');
       expect(body.isbn).toBe('9780306406157');
     });
@@ -483,19 +418,16 @@ describe('POST /api/items › ISBN lookup failures', () => {
       vi.mocked(fetch).mockRejectedValue(new Error('network down'));
 
       const res = await POST(postRequest(validBook({ isbn: '9780306406157' })));
-      expect(res.status).toBe(201);
-      const body = await res.json();
+      const body = await expectJsonBody(res, 201);
       expect(body.isbn).toBe('9780306406157');
     });
 
     it('duplicate ISBN (already in book_details) → 409 "ISBN already exists."', async () => {
       insertBookItem({ isbn: '9780306406157' });
-      stubFoundResponse({}); // lookup result is irrelevant to the duplicate check
+      stubFetchJson({}); // lookup result is irrelevant to the duplicate check
 
       const res = await POST(postRequest(validBook({ isbn: '9780306406157' })));
-      expect(res.status).toBe(409);
-      const body = await res.json();
-      expect(body.error).toBe('ISBN already exists.');
+      await expectJsonError(res, 409, 'ISBN already exists.');
     });
 
     it('omitting isbn entirely never calls lookupISBN / fetch', async () => {

@@ -11,6 +11,8 @@ vi.mock('../apiFetch', () => ({
 import { apiFetch } from '../apiFetch';
 import { getEbayBaseUrl, ebayExchangeFn } from '../ebay';
 import { ConnectorNotConfiguredError } from '../types';
+import { respond } from './apiResponses';
+import { captureThrown } from './captureThrown';
 
 const CLIENT_ID_VAR = 'EBAY_SANDBOX_CLIENT_ID';
 const CLIENT_SECRET_VAR = 'EBAY_SANDBOX_CLIENT_SECRET';
@@ -79,15 +81,11 @@ describe('ebayExchangeFn', () => {
   afterEach(afterEachEbayExchangeFn);
 
   it('POSTs to the eBay Sandbox token endpoint with a Basic-auth header and the refresh_token grant params', async () => {
-    vi.mocked(apiFetch).mockResolvedValueOnce({
-      status: 200,
-      ok: true,
-      body: {
-        access_token: 'new-access-token',
-        expires_in: 7200,
-        refresh_token: 'new-refresh-token',
-        token_type: 'Bearer',
-      },
+    respond(200, {
+      access_token: 'new-access-token',
+      expires_in: 7200,
+      refresh_token: 'new-refresh-token',
+      token_type: 'Bearer',
     });
 
     const result = await ebayExchangeFn('old-refresh-token');
@@ -125,12 +123,7 @@ describe('ebayExchangeFn', () => {
   it('throws ConnectorNotConfiguredError when EBAY_SANDBOX_CLIENT_ID is missing', async () => {
     delete process.env[CLIENT_ID_VAR];
 
-    let thrown: unknown;
-    try {
-      await ebayExchangeFn('old-refresh-token');
-    } catch (err) {
-      thrown = err;
-    }
+    const thrown = await captureThrown(() => ebayExchangeFn('old-refresh-token'));
 
     expect(thrown).toBeInstanceOf(ConnectorNotConfiguredError);
     expect((thrown as ConnectorNotConfiguredError).platform).toBe('ebay');
@@ -141,12 +134,7 @@ describe('ebayExchangeFn', () => {
   it('throws ConnectorNotConfiguredError when EBAY_SANDBOX_CLIENT_SECRET is missing', async () => {
     delete process.env[CLIENT_SECRET_VAR];
 
-    let thrown: unknown;
-    try {
-      await ebayExchangeFn('old-refresh-token');
-    } catch (err) {
-      thrown = err;
-    }
+    const thrown = await captureThrown(() => ebayExchangeFn('old-refresh-token'));
 
     expect(thrown).toBeInstanceOf(ConnectorNotConfiguredError);
     expect((thrown as ConnectorNotConfiguredError).platform).toBe('ebay');
@@ -155,11 +143,7 @@ describe('ebayExchangeFn', () => {
   });
 
   it('throws when apiFetch returns a non-ok response', async () => {
-    vi.mocked(apiFetch).mockResolvedValueOnce({
-      status: 400,
-      ok: false,
-      body: { error: 'invalid_grant' },
-    });
+    respond(400, { error: 'invalid_grant' });
 
     await expect(ebayExchangeFn('old-refresh-token')).rejects.toThrow(/400/);
   });
@@ -170,27 +154,19 @@ describe('ebayExchangeFn', () => {
   afterEach(afterEachEbayExchangeFn);
 
   it('throws a generic Error when apiFetch returns ok:true but the response is missing access_token', async () => {
-    vi.mocked(apiFetch).mockResolvedValueOnce({
-      status: 200,
-      ok: true,
-      body: { expires_in: 7200, token_type: 'Bearer' },
-    });
+    respond(200, { expires_in: 7200, token_type: 'Bearer' });
 
     await expect(ebayExchangeFn('old-refresh-token')).rejects.toThrow(/unexpected response shape/);
   });
 
   it('throws a generic Error when apiFetch returns ok:true but expires_in is not a number', async () => {
-    vi.mocked(apiFetch).mockResolvedValueOnce({
-      status: 200,
-      ok: true,
-      body: { access_token: 'tok', expires_in: '7200', token_type: 'Bearer' },
-    });
+    respond(200, { access_token: 'tok', expires_in: '7200', token_type: 'Bearer' });
 
     await expect(ebayExchangeFn('old-refresh-token')).rejects.toThrow(/unexpected response shape/);
   });
 
   it('throws when apiFetch returns ok:true but the body is null', async () => {
-    vi.mocked(apiFetch).mockResolvedValueOnce({ status: 200, ok: true, body: null });
+    respond(200, null);
 
     await expect(ebayExchangeFn('old-refresh-token')).rejects.toThrow(/unexpected response shape/);
   });
@@ -216,11 +192,7 @@ describe('ebayExchangeFn in production', () => {
   });
 
   it('uses the production token endpoint and the production client credentials', async () => {
-    vi.mocked(apiFetch).mockResolvedValueOnce({
-      status: 200,
-      ok: true,
-      body: { access_token: 'a', expires_in: 7200, token_type: 'Bearer' },
-    });
+    respond(200, { access_token: 'a', expires_in: 7200, token_type: 'Bearer' });
 
     await ebayExchangeFn('rt');
 

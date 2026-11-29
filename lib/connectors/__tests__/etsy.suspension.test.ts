@@ -12,6 +12,21 @@ import {
   etsyConnector,
 } from '../etsy';
 import { ConnectorPlatformError } from '../types';
+import { respondAlways } from './apiResponses';
+import { captureThrown } from './captureThrown';
+import { expectUnhealthyWithout } from './healthAssertions';
+
+/** Runs an update that must fail, and returns the recorded suspension reason. */
+async function recordedUpdateReason() {
+  await expect(updateListing('555', TENANT_ID, CONNECTION_ID, { title: 'x' })).rejects.toThrow(
+    ConnectorPlatformError,
+  );
+
+  return vi.mocked(recordSuspensionSignal).mock.calls[0][2];
+}
+
+const thrownByUpdate = () =>
+  captureThrown(() => updateListing('555', TENANT_ID, CONNECTION_ID, { title: 'x' }));
 
 describe('getEtsyShopId guard (shop_id_unresolved)', () => {
   it('throws shop_id_unresolved and never calls apiFetch when the stored credential is null', async () => {
@@ -51,11 +66,7 @@ describe('getEtsyShopId guard (shop_id_unresolved)', () => {
 
 describe('checkConnectionHealth', () => {
   it('returns {healthy:true} on a mocked successful response, hitting the exact shop-info GET URL', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 200,
-      ok: true,
-      body: { shop_id: 'shop-123' },
-    });
+    respondAlways(200, { shop_id: 'shop-123' });
 
     const result = await checkConnectionHealth(TENANT_ID, CONNECTION_ID);
 
@@ -70,11 +81,7 @@ describe('checkConnectionHealth', () => {
   });
 
   it('returns {healthy:false, ...} on a mocked failure, without throwing, with a status-specific detail message', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 500,
-      ok: false,
-      body: { error: 'internal error' },
-    });
+    respondAlways(500, { error: 'internal error' });
 
     const result = await checkConnectionHealth(TENANT_ID, CONNECTION_ID);
 
@@ -108,16 +115,9 @@ describe('checkConnectionHealth', () => {
   });
 
   it('records a suspension signal and scrubs the access token out of both the reason and the detail on a 403', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 403,
-      ok: false,
-      body: { error: `account suspended, last token was ${FAKE_SECRET_TOKEN}` },
-    });
+    respondAlways(403, { error: `account suspended, last token was ${FAKE_SECRET_TOKEN}` });
 
-    const result = await checkConnectionHealth(TENANT_ID, CONNECTION_ID);
-
-    expect(result.healthy).toBe(false);
-    expect(result.detail).not.toContain(FAKE_SECRET_TOKEN);
+    await expectUnhealthyWithout(checkConnectionHealth(TENANT_ID, CONNECTION_ID), FAKE_SECRET_TOKEN);
     expect(recordSuspensionSignal).toHaveBeenCalledTimes(1);
     const [, , reasonArg] = vi.mocked(recordSuspensionSignal).mock.calls[0];
     expect(reasonArg).not.toContain(FAKE_SECRET_TOKEN);
@@ -126,10 +126,7 @@ describe('checkConnectionHealth', () => {
   it('scrubs the access token out of the detail when the shop-info request itself throws (network error)', async () => {
     vi.mocked(apiFetch).mockRejectedValue(new Error(`network failure, last known token ${FAKE_SECRET_TOKEN}`));
 
-    const result = await checkConnectionHealth(TENANT_ID, CONNECTION_ID);
-
-    expect(result.healthy).toBe(false);
-    expect(result.detail).not.toContain(FAKE_SECRET_TOKEN);
+    await expectUnhealthyWithout(checkConnectionHealth(TENANT_ID, CONNECTION_ID), FAKE_SECRET_TOKEN);
   });
 });
 
@@ -172,11 +169,7 @@ describe('suspension classification', () => {
 
 describe('suspension classification', () => {
   it('a mocked suspension-shaped 403 response (unauthorized_shop) triggers exactly one recordSuspensionSignal call with the specific classified reason, credential-free', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 403,
-      ok: false,
-      body: { error_code: 'unauthorized_shop', message: 'shop is inactive' },
-    });
+    respondAlways(403, { error_code: 'unauthorized_shop', message: 'shop is inactive' });
 
     await expect(updateListing('555', TENANT_ID, CONNECTION_ID, { title: 'x' })).rejects.toThrow(
       ConnectorPlatformError,
@@ -197,34 +190,18 @@ describe('suspension classification', () => {
   });
 
   it('classifies a 403 mentioning only "inactive" (no unauthorized_shop/suspend) as etsy_403_shop_inactive', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 403,
-      ok: false,
-      body: { error: 'shop_inactive' },
-    });
+    respondAlways(403, { error: 'shop_inactive' });
 
-    await expect(updateListing('555', TENANT_ID, CONNECTION_ID, { title: 'x' })).rejects.toThrow(
-      ConnectorPlatformError,
-    );
-
-    const [, , reasonArg] = vi.mocked(recordSuspensionSignal).mock.calls[0];
+    const reasonArg = await recordedUpdateReason();
     expect(reasonArg).toBe('etsy_403_shop_inactive');
   });
 });
 
 describe('suspension classification', () => {
   it('classifies a 403 mentioning only "suspend" (no unauthorized_shop/inactive) as etsy_403_account_suspended', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 403,
-      ok: false,
-      body: { error: 'account_suspended' },
-    });
+    respondAlways(403, { error: 'account_suspended' });
 
-    await expect(updateListing('555', TENANT_ID, CONNECTION_ID, { title: 'x' })).rejects.toThrow(
-      ConnectorPlatformError,
-    );
-
-    const [, , reasonArg] = vi.mocked(recordSuspensionSignal).mock.calls[0];
+    const reasonArg = await recordedUpdateReason();
     expect(reasonArg).toBe('etsy_403_account_suspended');
   });
 
@@ -238,29 +215,16 @@ describe('suspension classification', () => {
       body: { error: 'seller account is disabled' },
     });
 
-    await expect(updateListing('555', TENANT_ID, CONNECTION_ID, { title: 'x' })).rejects.toThrow(
-      ConnectorPlatformError,
-    );
-
-    const [, , reasonArg] = vi.mocked(recordSuspensionSignal).mock.calls[0];
+    const reasonArg = await recordedUpdateReason();
     expect(reasonArg).toBe('etsy_403_suspected_suspension');
   });
 });
 
 describe('suspension classification', () => {
   it('a mocked transient error (500) does NOT trigger recordSuspensionSignal, and the thrown message actually includes the stringified body', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 500,
-      ok: false,
-      body: { error: 'internal server error' },
-    });
+    respondAlways(500, { error: 'internal server error' });
 
-    let thrown: unknown;
-    try {
-      await updateListing('555', TENANT_ID, CONNECTION_ID, { title: 'x' });
-    } catch (err) {
-      thrown = err;
-    }
+    const thrown = await thrownByUpdate();
 
     expect(thrown).toBeInstanceOf(ConnectorPlatformError);
     // safeStringify(body) must actually run -- kills a mutant that guts it
@@ -280,18 +244,9 @@ describe('suspension classification', () => {
 
 describe('secret scrubbing in thrown errors', () => {
   it('never leaks the seeded fake access token into a ConnectorPlatformError message', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 500,
-      ok: false,
-      body: { error: `internal error, token was ${FAKE_SECRET_TOKEN}` },
-    });
+    respondAlways(500, { error: `internal error, token was ${FAKE_SECRET_TOKEN}` });
 
-    let thrown: unknown;
-    try {
-      await updateListing('555', TENANT_ID, CONNECTION_ID, { title: 'x' });
-    } catch (err) {
-      thrown = err;
-    }
+    const thrown = await thrownByUpdate();
 
     expect(thrown).toBeInstanceOf(ConnectorPlatformError);
     const message = (thrown as ConnectorPlatformError).message;
@@ -299,18 +254,9 @@ describe('secret scrubbing in thrown errors', () => {
   });
 
   it('never leaks ETSY_API_KEY/ETSY_SHARED_SECRET env values into a thrown error message', async () => {
-    vi.mocked(apiFetch).mockResolvedValue({
-      status: 500,
-      ok: false,
-      body: { error: 'internal error, key was test-etsy-api-key' },
-    });
+    respondAlways(500, { error: 'internal error, key was test-etsy-api-key' });
 
-    let thrown: unknown;
-    try {
-      await updateListing('555', TENANT_ID, CONNECTION_ID, { title: 'x' });
-    } catch (err) {
-      thrown = err;
-    }
+    const thrown = await thrownByUpdate();
 
     expect(thrown).toBeInstanceOf(ConnectorPlatformError);
     const message = (thrown as ConnectorPlatformError).message;

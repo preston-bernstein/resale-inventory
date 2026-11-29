@@ -1,7 +1,5 @@
-import { describe, it, expect, beforeEach, beforeAll, vi } from 'vitest';
+import { describe, it, expect, beforeEach, beforeAll } from 'vitest';
 import {
-  CONNECTION_ID,
-  EXTERNAL_LISTING_ID,
   ITEM_ID,
   beforeAllVintedPlaywrightAction,
   beforeEachVintedPlaywrightAction,
@@ -9,104 +7,55 @@ import {
   buildListingInput,
   makeFakePage,
   mockScrubSecrets,
-  mockValidateSessionReadOnly,
-  mockWithSession,
   wireRealSession,
+  vintedSubject,
 } from './vinted.fixtures';
-import { DEFAULT_TENANT_ID } from '@/lib/constants';
+import * as vinted from '@/lib/connectors/vinted';
+import { createListing, classifyVintedSuspension, vintedConnector } from '@/lib/connectors/vinted';
+import { itExposesAllConnectorMethods } from './playwrightSessionCases';
+import { itScrubsWithEmptySecrets, itChecksAuthSelector, itPerformsLogin } from './playwrightHookCases';
 import {
-  createListing,
-  updateListing,
-  markSold,
-  delist,
-  checkConnectionHealth,
-  classifyVintedSuspension,
-  vintedConnector,
-} from '@/lib/connectors/vinted';
+  itReturnsNotFoundOnUpdate,
+  itFillsOnlyPatchedFields,
+  itClicksMarkSoldOnlyWhenFound,
+  itClicksDelistOnlyWhenFound,
+} from './playwrightPageActionCases';
+
+import type { ActionPages } from './playwrightPageActionCases';
+import type { FormCase } from './playwrightDescriptionCases';
+import { describeDescriptionCases } from './playwrightDescriptionCases';
+
+const subject = vintedSubject(vinted);
+const pages: ActionPages = {
+  noun: 'item',
+  missingId: '404-listing',
+  editUrl: (id) => `https://www.vinted.com/items/${id}/edit`,
+  detailUrl: (id) => `https://www.vinted.com/items/${id}`,
+  notFoundSelector: '[data-testid="item-not-found"]',
+  form: 'upload',
+  detail: 'item',
+};
+const form: FormCase = { form: 'upload', clothing: buildListingInput, book: buildBookListingInput };
 
 describe('vinted playwright action layer', () => {
   beforeAll(beforeAllVintedPlaywrightAction);
   beforeEach(beforeEachVintedPlaywrightAction);
 
   describe('updateListingAction (real callback invoked via a wired withSession)', () => {
-    it('navigates to the item edit page and returns not_found without filling/clicking anything when the item is missing', async () => {
-      const page = makeFakePage({
-        isVisible: vi.fn(async (selector: string) => selector === '[data-testid="item-not-found"]'),
-      });
-      wireRealSession(page);
+    itReturnsNotFoundOnUpdate(
+      subject,
+      pages,
+      'navigates to the item edit page and returns not_found without filling/clicking anything when the item is missing',
+    );
 
-      const result = await updateListing('404-listing', DEFAULT_TENANT_ID, CONNECTION_ID, { title: 'New title' });
-
-      expect(page.goto).toHaveBeenCalledWith('https://www.vinted.com/items/404-listing/edit');
-      expect(result).toEqual({ ok: false, reason: 'not_found' });
-      expect(page.fill).not.toHaveBeenCalled();
-      expect(page.click).not.toHaveBeenCalled();
-    });
-
-    it('fills only the patched fields by VALUE and saves when the item exists, filling nothing for an empty patch', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-
-      const emptyPatchResult = await updateListing(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID, {});
-      expect(page.fill).not.toHaveBeenCalled();
-      expect(page.click).toHaveBeenCalledWith('[data-testid="upload-save-button"]');
-      expect(emptyPatchResult).toEqual({ ok: true });
-
-      page.fill.mockClear();
-      await updateListing(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID, { title: 'Updated Title' });
-      expect(page.fill).toHaveBeenCalledWith('[data-testid="upload-title-input"]', 'Updated Title');
-      expect(page.fill).not.toHaveBeenCalledWith('[data-testid="upload-price-input"]', expect.anything());
-
-      page.fill.mockClear();
-      await updateListing(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID, { priceCents: 999 });
-      expect(page.fill).toHaveBeenCalledWith('[data-testid="upload-price-input"]', '9.99');
-    });
+    itFillsOnlyPatchedFields(subject, pages);
   });
-});
-
-describe('vinted playwright action layer', () => {
-  beforeAll(beforeAllVintedPlaywrightAction);
-  beforeEach(beforeEachVintedPlaywrightAction);
 
   describe('markSoldAction / delistAction (real callback invoked via a wired withSession)', () => {
-    it('markSold navigates to the item detail page, skips clicking when not found, clicks mark-as-sold when found', async () => {
-      const notFoundPage = makeFakePage({
-        isVisible: vi.fn(async (selector: string) => selector === '[data-testid="item-not-found"]'),
-      });
-      wireRealSession(notFoundPage);
-      const notFoundResult = await markSold(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-      expect(notFoundPage.goto).toHaveBeenCalledWith(`https://www.vinted.com/items/${EXTERNAL_LISTING_ID}`);
-      expect(notFoundResult).toEqual({ ok: false, reason: 'not_found' });
-      expect(notFoundPage.click).not.toHaveBeenCalled();
+    itClicksMarkSoldOnlyWhenFound(subject, pages);
 
-      const foundPage = makeFakePage();
-      wireRealSession(foundPage);
-      const foundResult = await markSold(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-      expect(foundPage.click).toHaveBeenCalledWith('[data-testid="item-mark-as-sold-button"]');
-      expect(foundResult).toEqual({ ok: true });
-    });
-
-    it('delist navigates to the item detail page, skips clicking when not found, clicks delist when found', async () => {
-      const notFoundPage = makeFakePage({
-        isVisible: vi.fn(async (selector: string) => selector === '[data-testid="item-not-found"]'),
-      });
-      wireRealSession(notFoundPage);
-      const notFoundResult = await delist(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-      expect(notFoundResult).toEqual({ ok: false, reason: 'not_found' });
-      expect(notFoundPage.click).not.toHaveBeenCalled();
-
-      const foundPage = makeFakePage();
-      wireRealSession(foundPage);
-      const foundResult = await delist(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-      expect(foundPage.click).toHaveBeenCalledWith('[data-testid="item-delist-button"]');
-      expect(foundResult).toEqual({ ok: true });
-    });
+    itClicksDelistOnlyWhenFound(subject, pages);
   });
-});
-
-describe('vinted playwright action layer', () => {
-  beforeAll(beforeAllVintedPlaywrightAction);
-  beforeEach(beforeEachVintedPlaywrightAction);
 
   describe('suspension regex: \\s+ (one-or-more) vs \\s (exactly-one) boundary cases', () => {
     it('vinted pattern 1 (account has been disabled/banned) matches with double spaces at every gap', () => {
@@ -135,181 +84,37 @@ describe('vinted playwright action layer', () => {
       expect(classifyVintedSuspension('This is a violation of vinteds policy.')).not.toBeNull();
     });
   });
+});
+
+describe('vinted playwright action layer', () => {
+  beforeAll(beforeAllVintedPlaywrightAction);
+  beforeEach(beforeEachVintedPlaywrightAction);
 
   describe('detectAndRecordSuspension scrubs with an empty secrets list', () => {
-    it('calls scrubSecrets(reason, []) -- never a non-empty secrets array', async () => {
-      mockValidateSessionReadOnly.mockResolvedValue({ healthy: false });
-      await checkConnectionHealth(DEFAULT_TENANT_ID, CONNECTION_ID);
-      const hooks = mockValidateSessionReadOnly.mock.calls[0][2];
-
-      const page = makeFakePage({ content: async () => 'Your account has been banned.' });
-      await hooks.validateSession(page);
-
-      expect(mockScrubSecrets).toHaveBeenCalledWith(expect.any(String), []);
+    itScrubsWithEmptySecrets(subject, {
+      banner: 'Your account has been banned.',
+      scrubSecrets: mockScrubSecrets,
     });
   });
-});
-
-describe('vinted playwright action layer', () => {
-  beforeAll(beforeAllVintedPlaywrightAction);
-  beforeEach(beforeEachVintedPlaywrightAction);
 
   describe('isAuthenticatedVintedSession / isItemNotFound check the EXACT selector string', () => {
-    it('validateSession reports authenticated only when isVisible is asked for the real wardrobe-nav selector', async () => {
-      mockValidateSessionReadOnly.mockResolvedValue({ healthy: false });
-      await checkConnectionHealth(DEFAULT_TENANT_ID, CONNECTION_ID);
-      const hooks = mockValidateSessionReadOnly.mock.calls[0][2];
+    itChecksAuthSelector(
+      subject,
+      '[data-testid="wardrobe-nav-link"]',
+      'validateSession reports authenticated only when isVisible is asked for the real wardrobe-nav selector',
+    );
 
-      const page = makeFakePage({
-        isVisible: vi.fn(async (selector: string) => selector === '[data-testid="wardrobe-nav-link"]'),
-      });
-
-      const authenticated = await hooks.validateSession(page);
-      expect(authenticated).toBe(true);
-    });
-
-    it('catches an isVisible rejection and treats the session as unauthenticated rather than throwing', async () => {
-      mockValidateSessionReadOnly.mockResolvedValue({ healthy: false });
-      await checkConnectionHealth(DEFAULT_TENANT_ID, CONNECTION_ID);
-      const hooks = mockValidateSessionReadOnly.mock.calls[0][2];
-
-      const page = makeFakePage({ isVisible: vi.fn().mockRejectedValue(new Error('closed page')) });
-
-      await expect(hooks.validateSession(page)).resolves.toBe(false);
-    });
   });
-});
-
-describe('vinted playwright action layer', () => {
-  beforeAll(beforeAllVintedPlaywrightAction);
-  beforeEach(beforeEachVintedPlaywrightAction);
 
   describe('performLogin session hook (invoked directly against a fake page)', () => {
-    it('navigates to /member/login, fills the credential VALUE, submits, and waits for the wardrobe-nav selector', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-      await createListing(buildListingInput());
-      const hooks = mockWithSession.mock.calls[0][3];
-
-      const loginPage = makeFakePage();
-      await hooks.performLogin(loginPage, 'super-secret-password');
-
-      expect(loginPage.goto).toHaveBeenCalledWith('https://www.vinted.com/member/login');
-      expect(loginPage.fill).toHaveBeenCalledWith(
-        '[data-testid="login-form-password-input"]',
-        'super-secret-password',
-      );
-      expect(loginPage.click).toHaveBeenCalledWith('[data-testid="login-form-submit-button"]');
-      expect(loginPage.waitForSelector).toHaveBeenCalledWith('[data-testid="wardrobe-nav-link"]', {
-        timeout: 15000,
-      });
+    itPerformsLogin(subject, {
+      name: 'navigates to /member/login, fills the credential VALUE, submits, and waits for the wardrobe-nav selector',
+      loginUrl: 'https://www.vinted.com/member/login',
+      navSelector: '[data-testid="wardrobe-nav-link"]',
     });
   });
 
-  describe('buildListingDescription (exercised via createListing)', () => {
-    it('joins all present clothing fields with newlines, in brand/size/color/condition order', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-
-      await createListing(buildListingInput());
-
-      expect(page.fill).toHaveBeenCalledWith(
-        '[data-testid="upload-description-input"]',
-        'Brand: Acme\nSize: M\nColor: Blue\nCondition: GUC',
-      );
-    });
-  });
-});
-
-describe('vinted playwright action layer', () => {
-  beforeAll(beforeAllVintedPlaywrightAction);
-  beforeEach(beforeEachVintedPlaywrightAction);
-
-  describe('buildListingDescription (exercised via createListing)', () => {
-    it('omits a clothing field entirely (no blank line) when its value is null', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-      const input = buildListingInput();
-      (input.details as { color: string | null }).color = null;
-
-      await createListing(input);
-
-      expect(page.fill).toHaveBeenCalledWith(
-        '[data-testid="upload-description-input"]',
-        'Brand: Acme\nSize: M\nCondition: GUC',
-      );
-    });
-
-    it('joins all present book fields with newlines, in author/publisher/isbn/condition order', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-
-      await createListing(buildBookListingInput());
-
-      expect(page.fill).toHaveBeenCalledWith(
-        '[data-testid="upload-description-input"]',
-        'By Jane Author\nPublisher: Acme Press\nISBN: 9780000000000\nCondition: Good',
-      );
-    });
-
-    it('omits missing book fields (publisher/isbn null) rather than leaving blank lines', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-      const input = buildBookListingInput();
-      (input.details as { publisher: string | null; isbn: string | null }).publisher = null;
-      (input.details as { publisher: string | null; isbn: string | null }).isbn = null;
-
-      await createListing(input);
-
-      expect(page.fill).toHaveBeenCalledWith(
-        '[data-testid="upload-description-input"]',
-        'By Jane Author\nCondition: Good',
-      );
-    });
-  });
-});
-
-describe('vinted playwright action layer', () => {
-  beforeAll(beforeAllVintedPlaywrightAction);
-  beforeEach(beforeEachVintedPlaywrightAction);
-
-  describe('fillCategoryFields null/undefined fallbacks', () => {
-    it('falls back to an empty string for brand when null, never a placeholder value', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-      const input = buildListingInput();
-      (input.details as { brand: string | null }).brand = null;
-
-      await createListing(input);
-
-      expect(page.fill).toHaveBeenCalledWith('[data-testid="upload-brand-input"]', '');
-    });
-
-    it('falls back to an empty string for size_label when null, never a placeholder value', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-      const input = buildListingInput();
-      (input.details as { size_label: string | null }).size_label = null;
-
-      await createListing(input);
-
-      expect(page.fill).toHaveBeenCalledWith('[data-testid="upload-size-input"]', '');
-    });
-
-    it('never fills the color field at all when color is null (guarded by `if (d.color)`)', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-      const input = buildListingInput();
-      (input.details as { color: string | null }).color = null;
-
-      await createListing(input);
-
-      const colorFillCalls = page.fill.mock.calls.filter(
-        ([selector]) => selector === '[data-testid="upload-color-input"]',
-      );
-      expect(colorFillCalls).toHaveLength(0);
-    });
-  });
+  describeDescriptionCases(subject, form, 'Blue');
 });
 
 describe('vinted playwright action layer', () => {
@@ -346,12 +151,6 @@ describe('vinted playwright action layer', () => {
   });
 
   describe('vintedConnector', () => {
-    it('exposes all 5 Connector methods', () => {
-      expect(vintedConnector.createListing).toBe(createListing);
-      expect(vintedConnector.updateListing).toBe(updateListing);
-      expect(vintedConnector.markSold).toBe(markSold);
-      expect(vintedConnector.delist).toBe(delist);
-      expect(vintedConnector.checkConnectionHealth).toBe(checkConnectionHealth);
-    });
+    itExposesAllConnectorMethods(vintedConnector, vinted);
   });
 });

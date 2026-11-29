@@ -126,3 +126,11 @@ export function wireSessionTo(mockWithSession: Mock, page: unknown): void {
     async (_tenantId: string, _connectionId: string, action: (p: unknown) => Promise<unknown>) => action(page),
   );
 }
+
+export function jacketInput(connectionId: string, itemId: string): ListingInput {
+  return buildClothingInput(connectionId, itemId, { title: 'Test Jacket', priceCents: 4500, color: 'Blue' });
+}
+
+export function shirtInput(connectionId: string, itemId: string): ListingInput {
+  return buildClothingInput(connectionId, itemId, { title: 'Test Shirt', priceCents: 2500, color: 'Blue' });
+}

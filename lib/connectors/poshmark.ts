@@ -2,10 +2,7 @@ import { v4 as uuidv4 } from 'uuid';
 import db from '@/lib/db';
 import { assertCanAutomate } from '@/lib/automationGate';
 import {
-  buildSessionHooks,
   fillClothingFields,
-  uploadSortedPhotos,
-  type SessionHooks,
   type PlaywrightPageLike,
 } from '@/lib/connectors/playwrightSession';
 import {
@@ -18,14 +15,17 @@ import {
   PoshmarkCooldownError,
   type Connector,
   type ListingInput,
-  type CreateListingResult,
   type DelistResult,
 } from '@/lib/connectors/types';
-import { buildListingDescription, formatPriceDollars } from '@/lib/connectors/listingContent';
 import {
   asPage,
   buildPlaywrightConnector,
   unpacedGuards,
+  LISTING_FORM_SELECTORS,
+  LISTING_CLOTHING_SELECTORS,
+  sellFormAction,
+  sessionHooksFor,
+  suspensionClassifier,
   type PlaywrightSite,
 } from '@/lib/connectors/playwrightConnector';
 
@@ -261,36 +261,7 @@ const POSHMARK_SUSPENSION_PATTERNS: RegExp[] = [
   /violat(?:ed|ion)s?\s+of\s+(?:our|poshmark'?s)\s+polic/i,
 ];
 
-/**
- * Returns a short, non-secret classification reason if `pageContent`
- * matches a known Poshmark suspension/restriction banner, or null
- * otherwise -- including for ambiguous/transient content (a timeout page,
- * a generic error, empty content), which must NEVER be classified as a
- * suspension.
- */
-export function classifyPoshmarkSuspension(pageContent: string): string | null {
-  if (!pageContent) {
-    return null;
-  }
-  const match = POSHMARK_SUSPENSION_PATTERNS.find((pattern) => pattern.test(pageContent));
-  return match ? `poshmark account restriction detected (matched pattern: ${match.source})` : null;
-}
-
-/**
- * Builds the SessionHooks passed to every withSession/validateSessionReadOnly
- * call this file makes -- delegates the actual validateSession/performLogin
- * composition (and the suspension check riding along with validateSession)
- * to playwrightSession.ts#buildSessionHooks, shared by every Playwright-
- * driven connector; only isAuthenticatedPoshmarkSession/
- * performPoshmarkLogin/classifyPoshmarkSuspension are Poshmark-specific.
- */
-function buildPoshmarkSessionHooks(tenantId: string, connectionId: string): SessionHooks {
-  return buildSessionHooks(tenantId, connectionId, {
-    isAuthenticated: isAuthenticatedPoshmarkSession,
-    performLogin: performPoshmarkLogin,
-    classifySuspension: classifyPoshmarkSuspension,
-  });
-}
+export const classifyPoshmarkSuspension = suspensionClassifier('poshmark', POSHMARK_SUSPENSION_PATTERNS);
 
 // ---------------------------------------------------------------------------
 // Listing content helpers
@@ -311,11 +282,7 @@ function buildPoshmarkSessionHooks(tenantId: string, connectionId: string): Sess
  */
 async function fillCategoryFields(page: PlaywrightPageLike, input: ListingInput): Promise<void> {
   if (input.category === 'clothing') {
-    await fillClothingFields(page, input.details as ClothingDetails, {
-      brand: '[data-testid="listing-brand-input"]',
-      size: '[data-testid="listing-size-input"]',
-      color: '[data-testid="listing-color-input"]',
-    });
+    await fillClothingFields(page, input.details as ClothingDetails, LISTING_CLOTHING_SELECTORS);
     return;
   }
 
@@ -346,16 +313,6 @@ async function fillCategoryFields(page: PlaywrightPageLike, input: ListingInput)
   }
 
   await page.check('[data-testid="listing-department-books"]');
-}
-
-/**
- * Uploads listing photos -- delegates the sort/path-extraction/
- * setInputFiles plumbing to playwrightSession.ts#uploadSortedPhotos,
- * shared by every photo-uploading connector; only the selector is
- * Poshmark-specific.
- */
-async function uploadListingPhotos(page: PlaywrightPageLike, photos: ListingInput['photos']): Promise<void> {
-  await uploadSortedPhotos(page, photos, '[data-testid="listing-photo-upload-input"]');
 }
 
 /**
@@ -404,51 +361,26 @@ function lookupItemIdForListing(tenantId: string, externalListingId: string): st
 // Connector methods
 // ---------------------------------------------------------------------------
 
-async function createListingAction(page: PlaywrightPageLike, input: ListingInput): Promise<CreateListingResult> {
-  // 1. Navigate to Poshmark's "Sell"/create-listing form -- the only page
-  //    this action ever visits besides the post-submit confirmation
-  //    redirect; it never enumerates the seller's closet as a side effect.
-  await page.goto(`${POSHMARK_BASE_URL}/create-listing`);
-
-  // 2. Fill listing fields using VALUE-based locators only -- title/
-  //    description/price values are passed as fill() arguments, never
-  //    interpolated into a selector string.
-  await page.fill('[data-testid="listing-title-input"]', input.title);
-  await page.fill('[data-testid="listing-description-input"]', buildListingDescription(input));
-  await page.fill('[data-testid="listing-price-input"]', formatPriceDollars(input.priceCents));
-
-  // 3. Category-specific fields (size/brand for clothing, department for
-  //    books).
-  await fillCategoryFields(page, input);
-
-  // 4. Photos -- Poshmark requires at least one image.
-  await uploadListingPhotos(page, input.photos);
-
-  // 5. Submit.
-  await page.click('[data-testid="list-item-submit-button"]');
-  await page.waitForURL(/\/listing\//).catch(() => undefined);
-
-  // 6. Extract the new listing id from the resulting URL. Falls back to
-  //    this app's own itemId only if the URL couldn't be parsed -- a
-  //    best-effort safety net, not the expected path.
-  const externalListingId = extractListingIdFromUrl(page.url()) ?? input.itemId;
-
-  return { externalListingId };
-}
+const createListingAction = sellFormAction({
+  createUrl: `${POSHMARK_BASE_URL}/create-listing`,
+  inputPrefix: 'listing',
+  fillDetails: fillCategoryFields,
+  photoInput: '[data-testid="listing-photo-upload-input"]',
+  submitButton: '[data-testid="list-item-submit-button"]',
+  createdUrl: /\/listing\//,
+  extractListingId: extractListingIdFromUrl,
+});
 
 const SITE: PlaywrightSite = {
   platform: 'poshmark',
-  buildHooks: buildPoshmarkSessionHooks,
+  buildHooks: sessionHooksFor({
+    isAuthenticated: isAuthenticatedPoshmarkSession,
+    performLogin: performPoshmarkLogin,
+    classifySuspension: classifyPoshmarkSuspension,
+  }),
   detailPageUrl: listingPageUrl,
   editPageUrl: listingEditPageUrl,
-  selectors: {
-    notFound: '[data-testid="listing-not-found"]',
-    titleInput: '[data-testid="listing-title-input"]',
-    priceInput: '[data-testid="listing-price-input"]',
-    saveButton: '[data-testid="listing-save-button"]',
-    markSoldButton: '[data-testid="listing-mark-as-sold-button"]',
-    delistButton: '[data-testid="listing-delist-button"]',
-  },
+  selectors: LISTING_FORM_SELECTORS,
 };
 
 function assertRelistAllowed(input: ListingInput): void {

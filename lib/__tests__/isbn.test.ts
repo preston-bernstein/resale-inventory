@@ -1,5 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { normalizeISBN, lookupISBN } from '../isbn';
+import {
+  expectInvalidWithoutFetch,
+  openLibraryBook,
+  streamedResponse,
+  stubFetchJson,
+  textResponse,
+} from './openLibraryStubs';
 
 // ---------------------------------------------------------------------------
 // normalizeISBN
@@ -66,41 +73,28 @@ describe('normalizeISBN', () => {
 // lookupISBN — fetch is mocked for all tests
 // ---------------------------------------------------------------------------
 
-function makeStreamResponse(data: unknown): Response {
-  const bytes = new TextEncoder().encode(JSON.stringify(data));
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(bytes);
-      controller.close();
-    },
+function useStubbedFetch() {
+  beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn());
   });
-  return { ok: true, body: stream } as unknown as Response;
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
 }
 
-const beforeEachLookupISBN = () => {
-  vi.stubGlobal('fetch', vi.fn());
-};
-
-const afterEachLookupISBN = () => {
-  vi.unstubAllGlobals();
-};
+/** Look up `isbn` (the reference ISBN-13 by default) and assert the whole result. */
+async function expectLookup(expected: Record<string, string>, isbn = '9780306406157') {
+  expect(await lookupISBN(isbn)).toEqual(expected);
+}
 
 describe('lookupISBN', () => {
-  beforeEach(beforeEachLookupISBN);
-  afterEach(afterEachLookupISBN);
+  useStubbedFetch();
 
   it('returns title/author/publisher on success', async () => {
-    const payload = {
-      'ISBN:9780306406157': {
-        title: 'On Being a Scientist',
-        authors: [{ name: 'Committee on Science' }],
-        publishers: [{ name: 'National Academies Press' }],
-      },
-    };
-    vi.mocked(fetch).mockResolvedValue(makeStreamResponse(payload));
+    const payload = openLibraryBook('9780306406157', 'On Being a Scientist', 'Committee on Science', 'National Academies Press');
+    stubFetchJson(payload);
 
-    const result = await lookupISBN('9780306406157');
-    expect(result).toEqual({
+    await expectLookup({
       status: 'found',
       title: 'On Being a Scientist',
       author: 'Committee on Science',
@@ -109,10 +103,9 @@ describe('lookupISBN', () => {
   });
 
   it('returns not-found when the ISBN is not in the response', async () => {
-    vi.mocked(fetch).mockResolvedValue(makeStreamResponse({}));
+    stubFetchJson({});
 
-    const result = await lookupISBN('9780306406157');
-    expect(result).toEqual({ status: 'not-found' });
+    await expectLookup({ status: 'not-found' });
   });
 
   it('returns unavailable/timeout on timeout (AbortError)', async () => {
@@ -120,25 +113,21 @@ describe('lookupISBN', () => {
       new DOMException('The operation was aborted.', 'AbortError'),
     );
 
-    const result = await lookupISBN('9780306406157');
-    expect(result).toEqual({ status: 'unavailable', reason: 'timeout' });
+    await expectLookup({ status: 'unavailable', reason: 'timeout' });
   });
 
   it('returns unavailable/network on network error', async () => {
     vi.mocked(fetch).mockRejectedValue(new Error('network error'));
 
-    const result = await lookupISBN('9780306406157');
-    expect(result).toEqual({ status: 'unavailable', reason: 'network' });
+    await expectLookup({ status: 'unavailable', reason: 'network' });
   });
 });
 
 describe('lookupISBN', () => {
-  beforeEach(beforeEachLookupISBN);
-  afterEach(afterEachLookupISBN);
+  useStubbedFetch();
 
   it('returns invalid for an invalid ISBN (not numeric)', async () => {
-    const result = await lookupISBN('NOTANISBN');
-    expect(result).toEqual({ status: 'invalid' });
+    await expectLookup({ status: 'invalid' }, 'NOTANISBN');
     // fetch should never have been called — invalid ISBN rejected before network
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
   });
@@ -146,75 +135,53 @@ describe('lookupISBN', () => {
   it('returns unavailable/oversize when response body exceeds 64 KB', async () => {
     // Build a payload > 64 KB
     const bigString = 'x'.repeat(65 * 1024);
-    const bytes = new TextEncoder().encode(bigString);
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(bytes);
-        controller.close();
-      },
-    });
-    vi.mocked(fetch).mockResolvedValue({ ok: true, body: stream } as unknown as Response);
+    vi.mocked(fetch).mockResolvedValue(textResponse(bigString));
 
-    const result = await lookupISBN('9780306406157');
-    expect(result).toEqual({ status: 'unavailable', reason: 'oversize' });
+    await expectLookup({ status: 'unavailable', reason: 'oversize' });
   });
 
   it('returns unavailable/bad-response when response is not ok', async () => {
     vi.mocked(fetch).mockResolvedValue({ ok: false, body: null } as unknown as Response);
 
-    const result = await lookupISBN('9780306406157');
-    expect(result).toEqual({ status: 'unavailable', reason: 'bad-response' });
+    await expectLookup({ status: 'unavailable', reason: 'bad-response' });
   });
 });
 
 describe('lookupISBN', () => {
-  beforeEach(beforeEachLookupISBN);
-  afterEach(afterEachLookupISBN);
+  useStubbedFetch();
 
   it('accepts ISBN-10 input and looks up normalised ISBN-13', async () => {
     // 0306406152 → ISBN-13 key ISBN:9780306406157
-    const payload = {
-      'ISBN:0306406152': {
-        title: 'Some Book',
-        authors: [{ name: 'Some Author' }],
-        publishers: [{ name: 'Some Press' }],
-      },
-    };
-    vi.mocked(fetch).mockResolvedValue(makeStreamResponse(payload));
+    const payload = openLibraryBook('0306406152', 'Some Book', 'Some Author', 'Some Press');
+    stubFetchJson(payload);
 
     // lookupISBN uses the raw stripped ISBN as the key, not the normalized ISBN-13
-    const result = await lookupISBN('0306406152');
-    expect(result).toEqual({
+    await expectLookup({
       status: 'found',
       title: 'Some Book',
       author: 'Some Author',
       publisher: 'Some Press',
-    });
+    }, '0306406152');
   });
 
   it('rejects a valid ISBN-10 suffix preceded by non-digit characters (regex must anchor at the start)', async () => {
     // Without the leading `^` on the ISBN-10 alternative, a string ending in a
     // valid 10-char ISBN-10 body would incorrectly validate regardless of prefix.
-    const result = await lookupISBN('ZZ0306406152');
-    expect(result).toEqual({ status: 'invalid' });
-    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+    await expectInvalidWithoutFetch(lookupISBN('ZZ0306406152'));
   });
 
   it('rejects a valid 13-digit suffix preceded by non-digit characters (regex must anchor at the start)', async () => {
     // Without the leading `^` on the 13-digit alternative, a string ending in
     // 13 digits would incorrectly validate regardless of prefix.
-    const result = await lookupISBN('ZZ9780593099322');
-    expect(result).toEqual({ status: 'invalid' });
-    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+    await expectInvalidWithoutFetch(lookupISBN('ZZ9780593099322'));
   });
 });
 
 describe('lookupISBN', () => {
-  beforeEach(beforeEachLookupISBN);
-  afterEach(afterEachLookupISBN);
+  useStubbedFetch();
 
   it('calls fetch with the correctly constructed Open Library URL and an abort signal', async () => {
-    vi.mocked(fetch).mockResolvedValue(makeStreamResponse({}));
+    stubFetchJson({});
 
     await lookupISBN('978-0-306-40615-7');
 
@@ -241,29 +208,19 @@ describe('lookupISBN', () => {
   });
 
   it('returns bad-response when response is not ok, even though a body is present', async () => {
-    const bytes = new TextEncoder().encode('{}');
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(bytes);
-        controller.close();
-      },
-    });
-    vi.mocked(fetch).mockResolvedValue({ ok: false, body: stream } as unknown as Response);
+    vi.mocked(fetch).mockResolvedValue(textResponse('{}', false));
 
-    const result = await lookupISBN('9780306406157');
-    expect(result).toEqual({ status: 'unavailable', reason: 'bad-response' });
+    await expectLookup({ status: 'unavailable', reason: 'bad-response' });
   });
 });
 
 describe('lookupISBN', () => {
-  beforeEach(beforeEachLookupISBN);
-  afterEach(afterEachLookupISBN);
+  useStubbedFetch();
 
   it('returns bad-response when response is ok but the body is missing', async () => {
     vi.mocked(fetch).mockResolvedValue({ ok: true, body: null } as unknown as Response);
 
-    const result = await lookupISBN('9780306406157');
-    expect(result).toEqual({ status: 'unavailable', reason: 'bad-response' });
+    await expectLookup({ status: 'unavailable', reason: 'bad-response' });
   });
 
   it('does not flag a body of exactly 64 KB as oversize (boundary)', async () => {
@@ -272,66 +229,35 @@ describe('lookupISBN', () => {
     const payload = '{}' + ' '.repeat(65536 - 2);
     const bytes = new TextEncoder().encode(payload);
     expect(bytes.length).toBe(65536);
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(bytes);
-        controller.close();
-      },
-    });
-    vi.mocked(fetch).mockResolvedValue({ ok: true, body: stream } as unknown as Response);
+    vi.mocked(fetch).mockResolvedValue(streamedResponse([bytes]));
 
-    const result = await lookupISBN('9780306406157');
-    expect(result).toEqual({ status: 'not-found' });
+    await expectLookup({ status: 'not-found' });
   });
 
   it('treats a null thrown value as a non-abort network error', async () => {
     vi.mocked(fetch).mockRejectedValue(null);
-    const result = await lookupISBN('9780306406157');
-    expect(result).toEqual({ status: 'unavailable', reason: 'network' });
+    await expectLookup({ status: 'unavailable', reason: 'network' });
   });
 });
 
 describe('lookupISBN', () => {
-  beforeEach(beforeEachLookupISBN);
-  afterEach(afterEachLookupISBN);
+  useStubbedFetch();
 
   it('returns unavailable/bad-response when the body is not valid JSON', async () => {
-    const bytes = new TextEncoder().encode('not json');
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(bytes);
-        controller.close();
-      },
-    });
-    vi.mocked(fetch).mockResolvedValue({ ok: true, body: stream } as unknown as Response);
+    vi.mocked(fetch).mockResolvedValue(textResponse('not json'));
 
-    const result = await lookupISBN('9780306406157');
-    expect(result).toEqual({ status: 'unavailable', reason: 'bad-response' });
+    await expectLookup({ status: 'unavailable', reason: 'bad-response' });
   });
 
   it('correctly reassembles a multi-chunk response body', async () => {
-    const payload = JSON.stringify({
-      'ISBN:9780306406157': {
-        title: 'Chunked Book',
-        authors: [{ name: 'Chunky Author' }],
-        publishers: [{ name: 'Chunky Press' }],
-      },
-    });
+    const payload = JSON.stringify(openLibraryBook('9780306406157', 'Chunked Book', 'Chunky Author', 'Chunky Press'));
     const fullBytes = new TextEncoder().encode(payload);
     const mid = Math.floor(fullBytes.length / 2);
     const chunk1 = fullBytes.slice(0, mid);
     const chunk2 = fullBytes.slice(mid);
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(chunk1);
-        controller.enqueue(chunk2);
-        controller.close();
-      },
-    });
-    vi.mocked(fetch).mockResolvedValue({ ok: true, body: stream } as unknown as Response);
+    vi.mocked(fetch).mockResolvedValue(streamedResponse([chunk1, chunk2]));
 
-    const result = await lookupISBN('9780306406157');
-    expect(result).toEqual({
+    await expectLookup({
       status: 'found',
       title: 'Chunked Book',
       author: 'Chunky Author',
@@ -341,13 +267,12 @@ describe('lookupISBN', () => {
 });
 
 describe('lookupISBN', () => {
-  beforeEach(beforeEachLookupISBN);
-  afterEach(afterEachLookupISBN);
+  useStubbedFetch();
 
   it('clears the timeout after a successful lookup', async () => {
     vi.useFakeTimers();
     const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
-    vi.mocked(fetch).mockResolvedValue(makeStreamResponse({}));
+    stubFetchJson({});
 
     await lookupISBN('9780306406157');
 
@@ -365,10 +290,9 @@ describe('lookupISBN', () => {
         publishers: [],
       },
     };
-    vi.mocked(fetch).mockResolvedValue(makeStreamResponse(payload));
+    stubFetchJson(payload);
 
-    const result = await lookupISBN('9780306406157');
-    expect(result).toEqual({
+    await expectLookup({
       status: 'found',
       title: 'No Credited People',
       author: '',

@@ -70,6 +70,15 @@ beforeEach(() => {
   vi.spyOn(console, 'log').mockImplementation(() => {});
 });
 
+/** A real credential with saved state, and a browser page already signed in. */
+function stubSavedSession() {
+  vi.mocked(getDecryptedCredential).mockReturnValue({
+    credential: 'real-pass',
+    sessionState: { cookies: [], origins: [] },
+  });
+  newPage.mockResolvedValue({ url: () => 'https://example.com/dashboard' });
+}
+
 describe('isDryRunCredential', () => {
   it('is true for null/undefined/empty and the reserved marker', () => {
     expect(isDryRunCredential(null)).toBe(true);
@@ -187,11 +196,7 @@ function createDeferred<T>() {
 // exact moment each call starts and settles.
 describe('withSession', () => {
   it('a third call still queues behind a still-pending second call, even after the first call has fully settled', async () => {
-    vi.mocked(getDecryptedCredential).mockReturnValue({
-      credential: 'real-pass',
-      sessionState: { cookies: [], origins: [] },
-    });
-    newPage.mockResolvedValue({ url: () => 'https://example.com/dashboard' });
+    stubSavedSession();
 
     const dA = createDeferred<string>();
     const dB = createDeferred<string>();
@@ -317,11 +322,7 @@ describe('withSession real (non-dry-run) path', () => {
 
 describe('withSession real (non-dry-run) path', () => {
   it('closes the browser even when action() itself throws', async () => {
-    vi.mocked(getDecryptedCredential).mockReturnValue({
-      credential: 'real-pass',
-      sessionState: { cookies: [], origins: [] },
-    });
-    newPage.mockResolvedValue({ url: () => 'https://example.com/dashboard' });
+    stubSavedSession();
 
     const action = vi.fn().mockRejectedValue(new Error('action blew up'));
 
