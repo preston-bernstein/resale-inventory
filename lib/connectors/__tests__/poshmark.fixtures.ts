@@ -1,17 +1,17 @@
 import { vi } from 'vitest';
+import type { Connector } from '@/lib/connectors/types';
+import type { WiredSubject } from './playwrightSubject';
+import { fakePage, wireNewPage } from './playwrightWiredPage';
+import { sessionMocks } from './playwrightConnectorFixtures';
 import type { Mock } from 'vitest';
 import { v4 as uuidv4 } from 'uuid';
 import db from '@/lib/db';
 import { DEFAULT_TENANT_ID } from '@/lib/constants';
 import { assertCanAutomate } from '@/lib/automationGate';
-import type { ListingInput } from '@/lib/connectors/types';
 import {
-  buildBookInput,
-  buildClothingInput,
-  buildElectronicsInput,
+  shirtInput,
   makeFakePageWith,
 } from './playwrightListingBuilders';
-import { mockWithSession } from './playwrightConnectorFixtures';
 
 // lib/automationGate.ts hits the real DB (getConnection/hasValidConsent) --
 // mock it the same way lib/connectors/__tests__/gate.test.ts does, so the
@@ -127,52 +127,37 @@ export function linkItemPlatform(itemId: string, externalListingId: string): voi
   ).run(uuidv4(), itemId, DEFAULT_TENANT_ID, externalListingId);
 }
 
-export function buildListingInput(connectionId: string, itemId: string): ListingInput {
-  return buildClothingInput(connectionId, itemId, { title: 'Test Shirt', priceCents: 2500, color: 'Blue' });
-}
-
-  // Fake Playwright `Page`. Originally only used by the suspension-
-// classification tests (invoking the captured SessionHooks#validateSession
-// hook directly), now also handed to createListing/updateListing/markSold/
-// delist's real action callback by mocking withSession to actually invoke
-// it -- see the "(real withSession callback invoked)" describe blocks
-// below -- so the real Playwright-interaction code inside those callbacks
-// (navigation, value-based fills, id extraction) executes under test
-// instead of being skipped as it was when withSession was mocked wholesale
-// with no callback invocation.
 export function makeFakePage(overrides: Parameters<typeof makeFakePageWith>[1] = {}) {
   return makeFakePageWith({ url: () => 'https://poshmark.com/listing/test-shirt-abc123', isVisible: true }, overrides);
 }
 
-export function buildBookListingInput(connectionId: string, itemId: string): ListingInput {
-  return buildBookInput(connectionId, itemId);
+export const beforeEachRealWithSession = () => {
+  wireNewPage(makeFakePage);
+};
+
+export const wireFreshPage = () => wireNewPage(makeFakePage);
+
+export { mockWithSession } from './playwrightConnectorFixtures';
+
+function newPoshmarkTarget() {
+  const connectionId = insertConnection();
+  const itemId = insertItem();
+  const listingId = 'POSH-TARGET-1';
+  linkItemPlatform(itemId, listingId);
+  return { connectionId, listingId, input: shirtInput(connectionId, itemId) };
 }
 
-export function buildElectronicsListingInput(connectionId: string, itemId: string): ListingInput {
-  return buildElectronicsInput(connectionId, itemId);
+export function poshmarkSubject(connector: Connector): WiredSubject {
+  return {
+    platform: 'poshmark',
+    connector,
+    mocks: sessionMocks,
+    makeFakePage,
+    page: () => fakePage,
+    newTarget: newPoshmarkTarget,
+  };
 }
 
-export let fakePage: ReturnType<typeof makeFakePage>;
-
-export const beforeEachCreateListingActionRealWithSession = () => {
-  fakePage = makeFakePage();
-  mockWithSession.mockImplementation((_tenantId: string, _connectionId: string, action: (page: unknown) => unknown) =>
-    action(fakePage),
-  );
-};
-
-export const beforeEachUpdateListingActionRealWithSession = () => {
-  fakePage = makeFakePage();
-  mockWithSession.mockImplementation((_tenantId: string, _connectionId: string, action: (page: unknown) => unknown) =>
-    action(fakePage),
-  );
-};
-
-export const beforeEachDelistActionRealWithSession = () => {
-  fakePage = makeFakePage();
-  mockWithSession.mockImplementation((_tenantId: string, _connectionId: string, action: (page: unknown) => unknown) =>
-    action(fakePage),
-  );
-};
-
-export { mockRecordSuspensionSignal, mockValidateSessionReadOnly, mockWithSession } from './playwrightConnectorFixtures';
+export { buildBookInput as buildBookListingInput, buildElectronicsInput as buildElectronicsListingInput } from './playwrightListingBuilders';
+export { fakePage } from './playwrightWiredPage';
+export { shirtInput as buildListingInput } from './playwrightListingBuilders';
