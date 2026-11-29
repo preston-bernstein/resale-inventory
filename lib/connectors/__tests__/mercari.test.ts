@@ -9,7 +9,9 @@ import {
   mockValidateSessionReadOnly,
   mockWithSession,
   wireRealSession,
+  mercariSubject,
 } from './mercari.fixtures';
+import * as mercari from '@/lib/connectors/mercari';
 import { DEFAULT_TENANT_ID } from '@/lib/constants';
 import { ConnectorRateLimitedError } from '@/lib/connectors/types';
 import {
@@ -20,47 +22,58 @@ import {
   checkConnectionHealth,
   classifyMercariSuspension,
 } from '@/lib/connectors/mercari';
+import {
+  itDelegatesEachMutationOnce,
+  itSurfacesDryRunPlaceholder,
+  itChecksHealthReadOnly,
+} from './playwrightSessionCases';
+import { itRecordsOneSuspensionSignal, itIgnoresTransientFailures } from './playwrightHookCases';
+import {
+  expectStaticSelectors,
+  expectClothingFills,
+  itSkipsUploadWithoutPhotos,
+} from './playwrightCreateCases';
+import { captureThrown } from './captureThrown';
+import { expectSortedPhotoUpload } from './playwrightCreateCases';
+
+const subject = mercariSubject(mercari);
+
+function itClicksOnExistingMercariItem(method: 'markSold' | 'delist', verb: string, testId: string) {
+  it('navigates to the item detail page and returns not_found without clicking when the item is missing', async () => {
+    const page = makeFakePage({ isVisible: vi.fn().mockResolvedValue(true) });
+    wireRealSession(page);
+
+    const result = await mercari[method]('MERC-404', DEFAULT_TENANT_ID, 'conn-1');
+
+    expect(page.goto).toHaveBeenCalledWith('https://www.mercari.com/us/item/MERC-404/');
+    expect(result).toEqual({ ok: false, reason: 'not_found' });
+    expect(page.click).not.toHaveBeenCalled();
+  });
+
+  it(`clicks ${verb} and returns ok when the item exists`, async () => {
+    const page = makeFakePage();
+    wireRealSession(page);
+
+    const result = await mercari[method]('MERC-1', DEFAULT_TENANT_ID, 'conn-1');
+
+    expect(page.click).toHaveBeenCalledWith(`[data-testid="${testId}"]`);
+    expect(result).toEqual({ ok: true });
+  });
+}
 
 describe('mercari playwright action layer', () => {
   beforeEach(beforeEachMercariPlaywrightAction);
 
   describe('dry-run / delegation to the shared Playwright session harness', () => {
-    it('createListing/updateListing/markSold/delist never launch a browser context themselves -- each delegates to the mocked withSession exactly once', async () => {
-      const connectionId = 'conn-1';
-      const itemId = 'item-1';
-      const externalListingId = 'MERC-DELEGATE-1';
+    itDelegatesEachMutationOnce(
+      subject,
+      'createListing/updateListing/markSold/delist never launch a browser context themselves -- each delegates to the mocked withSession exactly once',
+    );
 
-      mockWithSession.mockResolvedValueOnce({ externalListingId });
-      await createListing(buildListingInput(connectionId, itemId));
-      expect(mockWithSession).toHaveBeenCalledTimes(1);
-
-      mockWithSession.mockClear();
-      mockWithSession.mockResolvedValueOnce({ ok: true });
-      await updateListing(externalListingId, DEFAULT_TENANT_ID, connectionId, { title: 'New title' });
-      expect(mockWithSession).toHaveBeenCalledTimes(1);
-
-      mockWithSession.mockClear();
-      mockWithSession.mockResolvedValueOnce({ ok: true });
-      await markSold(externalListingId, DEFAULT_TENANT_ID, connectionId);
-      expect(mockWithSession).toHaveBeenCalledTimes(1);
-
-      mockWithSession.mockClear();
-      mockWithSession.mockResolvedValueOnce({ ok: true });
-      await delist(externalListingId, DEFAULT_TENANT_ID, connectionId);
-      expect(mockWithSession).toHaveBeenCalledTimes(1);
-    });
-
-    it('dry-run mode never launches a browser context -- withSession (mocked here, the sole choke point for playwright/browser access) resolving a dry-run-shaped result is exactly what mercari.ts sees and returns, with no separate browser-launch path of its own', async () => {
-      const connectionId = 'conn-dry-run';
-      const itemId = 'item-dry-run';
-      const dryRunResult = { dryRun: true, platform: 'mercari', connectionId };
-      mockWithSession.mockResolvedValueOnce(dryRunResult);
-
-      const result = await createListing(buildListingInput(connectionId, itemId));
-
-      expect(result).toBe(dryRunResult);
-      expect(mockWithSession).toHaveBeenCalledTimes(1);
-    });
+    itSurfacesDryRunPlaceholder(
+      subject,
+      'dry-run mode never launches a browser context -- withSession (mocked here, the sole choke point for playwright/browser access) resolving a dry-run-shaped result is exactly what mercari.ts sees and returns, with no separate browser-launch path of its own',
+    );
   });
 });
 
@@ -75,12 +88,7 @@ describe('mercari playwright action layer', () => {
         throw new ConnectorRateLimitedError('mercari', connectionId);
       });
 
-      let caught: unknown;
-      try {
-        await createListing(buildListingInput(connectionId, itemId));
-      } catch (err) {
-        caught = err;
-      }
+      const caught = await captureThrown(() => createListing(buildListingInput(connectionId, itemId)));
 
       expect(caught).toBeInstanceOf(ConnectorRateLimitedError);
       expect(mockEnforcePacing).toHaveBeenCalledWith('mercari', connectionId);
@@ -146,29 +154,14 @@ describe('mercari playwright action layer', () => {
       expect(callOrder).toEqual(['enforcePacing', 'withSession']);
     });
   });
+
+  describe('checkConnectionHealth', () => {
+    itChecksHealthReadOnly(subject, 'calls validateSessionReadOnly and never enforcePacing or withSession');
+  });
 });
 
 describe('mercari playwright action layer', () => {
   beforeEach(beforeEachMercariPlaywrightAction);
-
-  describe('checkConnectionHealth', () => {
-    it('calls validateSessionReadOnly and never enforcePacing or withSession', async () => {
-      const connectionId = 'conn-health';
-      mockValidateSessionReadOnly.mockResolvedValue({ healthy: true });
-
-      const result = await checkConnectionHealth(DEFAULT_TENANT_ID, connectionId);
-
-      expect(result).toEqual({ healthy: true });
-      expect(mockValidateSessionReadOnly).toHaveBeenCalledTimes(1);
-      expect(mockValidateSessionReadOnly).toHaveBeenCalledWith(
-        DEFAULT_TENANT_ID,
-        connectionId,
-        expect.any(Object),
-      );
-      expect(mockEnforcePacing).not.toHaveBeenCalled();
-      expect(mockWithSession).not.toHaveBeenCalled();
-    });
-  });
 
   describe('suspension classification', () => {
     it('classifyMercariSuspension matches known Mercari suspension/restriction banner text', () => {
@@ -182,68 +175,17 @@ describe('mercari playwright action layer', () => {
       expect(classifyMercariSuspension('<html><body>Welcome back!</body></html>')).toBeNull();
       expect(classifyMercariSuspension('Navigation timeout of 30000ms exceeded')).toBeNull();
     });
-  });
-});
 
-describe('mercari playwright action layer', () => {
-  beforeEach(beforeEachMercariPlaywrightAction);
-
-  describe('suspension classification', () => {
-    it('records exactly one suspension signal, with a scrubbed reason, when the session hooks see a suspension-shaped page', async () => {
-      const connectionId = 'conn-suspended';
-      mockValidateSessionReadOnly.mockResolvedValue({ healthy: false });
-
-      await checkConnectionHealth(DEFAULT_TENANT_ID, connectionId);
-
-      // Capture the SessionHooks this file built and passed to the mocked
-      // validateSessionReadOnly, then drive its validateSession hook
-      // directly against a fake page -- simulating what
-      // playwrightSession.ts's real implementation would do.
-      const hooks = mockValidateSessionReadOnly.mock.calls[0][2];
-      const page = makeFakePage({
-        content: async () => 'Your account has been deactivated for policy violations.',
-      });
-
-      await hooks.validateSession(page);
-
-      expect(mockRecordSuspensionSignal).toHaveBeenCalledTimes(1);
-      const [tenantId, connId, reason, toStatus] = mockRecordSuspensionSignal.mock.calls[0];
-      expect(tenantId).toBe(DEFAULT_TENANT_ID);
-      expect(connId).toBe(connectionId);
-      expect(typeof reason).toBe('string');
-      // Not a raw, unprocessed banner string -- scrubSecrets ran over it.
-      expect(reason).not.toBe('Your account has been deactivated for policy violations.');
-      expect(toStatus).toBe('suspended');
+    itRecordsOneSuspensionSignal(subject, {
+      banner: 'Your account has been deactivated for policy violations.',
+      // Not a raw banner string: scrubSecrets ran over it.
+      checkReason: (reason) => expect(reason).not.toBe('Your account has been deactivated for policy violations.'),
     });
-  });
-});
 
-describe('mercari playwright action layer', () => {
-  beforeEach(beforeEachMercariPlaywrightAction);
-
-  describe('suspension classification', () => {
-    it('does not record a suspension signal for a transient/ambiguous failure (e.g. navigation timeout, or unrelated content)', async () => {
-      const connectionId = 'conn-transient';
-      mockValidateSessionReadOnly.mockResolvedValue({ healthy: false });
-
-      await checkConnectionHealth(DEFAULT_TENANT_ID, connectionId);
-
-      const hooks = mockValidateSessionReadOnly.mock.calls[0][2];
-
-      // Case 1: page.content() itself throws (e.g. a navigation timeout).
-      const timeoutPage = makeFakePage({
-        content: async () => {
-          throw new Error('Timeout 30000ms exceeded.');
-        },
-      });
-      await hooks.validateSession(timeoutPage);
-
-      // Case 2: page.content() resolves, but to unrelated/ambiguous text.
-      const genericPage = makeFakePage({ content: async () => '<html>Something went wrong</html>' });
-      await hooks.validateSession(genericPage);
-
-      expect(mockRecordSuspensionSignal).not.toHaveBeenCalled();
-    });
+    itIgnoresTransientFailures(
+      subject,
+      'does not record a suspension signal for a transient/ambiguous failure (e.g. navigation timeout, or unrelated content)',
+    );
   });
 });
 
@@ -268,14 +210,7 @@ describe('mercari playwright action layer', () => {
       expect(page.click).toHaveBeenCalledWith('[data-testid="list-item-submit-button"]');
       expect(result).toEqual({ externalListingId: 'm99887766' });
 
-      // Selector safety: every fill() selector arg is a static data-testid
-      // string -- never the tenant's title/description text interpolated
-      // into the selector itself.
-      for (const call of page.fill.mock.calls) {
-        const [selector] = call;
-        expect(selector).toMatch(/^\[data-testid="/);
-        expect(selector).not.toContain(input.title);
-      }
+      expectStaticSelectors(page, input.title);
     });
 
     it('falls back to input.itemId when the post-submit URL does not match the expected /item/<id>/ shape', async () => {
@@ -287,6 +222,16 @@ describe('mercari playwright action layer', () => {
 
       expect(result).toEqual({ externalListingId: 'item-fallback-1' });
     });
+
+    it('fills brand/size/color for a clothing listing using the details VALUES, never a book checkbox', async () => {
+      const page = makeFakePage();
+      wireRealSession(page);
+
+      await createListing(buildListingInput('conn-1', 'item-1'));
+
+      expectClothingFills(page, 'Blue');
+      expect(page.check).not.toHaveBeenCalled();
+    });
   });
 });
 
@@ -294,18 +239,6 @@ describe('mercari playwright action layer', () => {
   beforeEach(beforeEachMercariPlaywrightAction);
 
   describe('createListingAction (real callback invoked via a wired withSession)', () => {
-    it('fills brand/size/color for a clothing listing using the details VALUES, never a book checkbox', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-
-      await createListing(buildListingInput('conn-1', 'item-1'));
-
-      expect(page.fill).toHaveBeenCalledWith('[data-testid="listing-brand-input"]', 'Acme');
-      expect(page.fill).toHaveBeenCalledWith('[data-testid="listing-size-input"]', 'M');
-      expect(page.fill).toHaveBeenCalledWith('[data-testid="listing-color-input"]', 'Blue');
-      expect(page.check).not.toHaveBeenCalled();
-    });
-
     it('checks the Books category checkbox for a book listing instead of filling brand/size/color', async () => {
       const page = makeFakePage();
       wireRealSession(page);
@@ -315,45 +248,12 @@ describe('mercari playwright action layer', () => {
       expect(page.check).toHaveBeenCalledWith('[data-testid="listing-category-books"]');
       expect(page.fill).not.toHaveBeenCalledWith('[data-testid="listing-brand-input"]', expect.anything());
     });
-  });
-});
 
-describe('mercari playwright action layer', () => {
-  beforeEach(beforeEachMercariPlaywrightAction);
-
-  describe('createListingAction (real callback invoked via a wired withSession)', () => {
     it('uploads photos sorted by sort_order, passing paths by VALUE to setInputFiles, WITHOUT mutating the caller\'s photos array', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-
-      const input = buildListingInput('conn-1', 'item-1');
-      const originalPhotos = [
-        { id: 'p2', path: '/tmp/second.jpg', sort_order: 2 },
-        { id: 'p1', path: '/tmp/first.jpg', sort_order: 1 },
-      ];
-      input.photos = originalPhotos;
-
-      await createListing(input);
-
-      expect(page.setInputFiles).toHaveBeenCalledWith('[data-testid="listing-photo-upload-input"]', [
-        '/tmp/first.jpg',
-        '/tmp/second.jpg',
-      ]);
-      // The `.slice()` before `.sort()` must produce a defensive copy --
-      // the caller's own array/object references are never reordered or
-      // mutated in place.
-      expect(originalPhotos).toBe(input.photos);
-      expect(originalPhotos.map((p) => p.id)).toEqual(['p2', 'p1']);
+      await expectSortedPhotoUpload(subject, buildListingInput('conn-1', 'item-1'), '[data-testid="listing-photo-upload-input"]');
     });
 
-    it('never calls setInputFiles when there are no photos', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-
-      await createListing(buildListingInput('conn-1', 'item-1'));
-
-      expect(page.setInputFiles).not.toHaveBeenCalled();
-    });
+    itSkipsUploadWithoutPhotos(subject, () => buildListingInput('conn-1', 'item-1'));
   });
 });
 
@@ -394,59 +294,13 @@ describe('mercari playwright action layer', () => {
       expect(page.fill).toHaveBeenCalledWith('[data-testid="listing-price-input"]', '9.99');
     });
   });
-});
-
-describe('mercari playwright action layer', () => {
-  beforeEach(beforeEachMercariPlaywrightAction);
 
   describe('markSoldAction (real callback invoked via a wired withSession)', () => {
-    it('navigates to the item detail page and returns not_found without clicking when the item is missing', async () => {
-      const page = makeFakePage({ isVisible: vi.fn().mockResolvedValue(true) });
-      wireRealSession(page);
-
-      const result = await markSold('MERC-404', DEFAULT_TENANT_ID, 'conn-1');
-
-      expect(page.goto).toHaveBeenCalledWith('https://www.mercari.com/us/item/MERC-404/');
-      expect(result).toEqual({ ok: false, reason: 'not_found' });
-      expect(page.click).not.toHaveBeenCalled();
-    });
-
-    it('clicks mark-as-sold and returns ok when the item exists', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-
-      const result = await markSold('MERC-1', DEFAULT_TENANT_ID, 'conn-1');
-
-      expect(page.click).toHaveBeenCalledWith('[data-testid="listing-mark-as-sold-button"]');
-      expect(result).toEqual({ ok: true });
-    });
+    itClicksOnExistingMercariItem('markSold', 'mark-as-sold', 'listing-mark-as-sold-button');
   });
-});
-
-describe('mercari playwright action layer', () => {
-  beforeEach(beforeEachMercariPlaywrightAction);
 
   describe('delistAction (real callback invoked via a wired withSession)', () => {
-    it('navigates to the item detail page and returns not_found without clicking when the item is missing', async () => {
-      const page = makeFakePage({ isVisible: vi.fn().mockResolvedValue(true) });
-      wireRealSession(page);
-
-      const result = await delist('MERC-404', DEFAULT_TENANT_ID, 'conn-1');
-
-      expect(page.goto).toHaveBeenCalledWith('https://www.mercari.com/us/item/MERC-404/');
-      expect(result).toEqual({ ok: false, reason: 'not_found' });
-      expect(page.click).not.toHaveBeenCalled();
-    });
-
-    it('clicks delist and returns ok when the item exists', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-
-      const result = await delist('MERC-1', DEFAULT_TENANT_ID, 'conn-1');
-
-      expect(page.click).toHaveBeenCalledWith('[data-testid="listing-delist-button"]');
-      expect(result).toEqual({ ok: true });
-    });
+    itClicksOnExistingMercariItem('delist', 'delist', 'listing-delist-button');
   });
 });
 

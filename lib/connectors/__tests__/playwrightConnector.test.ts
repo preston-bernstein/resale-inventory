@@ -1,9 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { mockValidateSessionReadOnly, mockWithSession } from './playwrightConnectorFixtures';
 import {
-  mockValidateSessionReadOnly,
-  mockWithSession,
-} from './playwrightConnectorFixtures';
-import { buildBookInput, buildClothingInput, makeFakePageWith, wireSessionTo } from './playwrightListingBuilders';
+  buildBookInput,
+  buildClothingInput,
+  makeFakePageWith,
+  wireSessionTo,
+} from './playwrightListingBuilders';
 import { buildPlaywrightConnector, type PlaywrightSite, type SessionGuards } from '../playwrightConnector';
 import { UnsupportedCategoryError } from '@/lib/connectors/types';
 import type { PlaywrightPageLike } from '../playwrightSession';

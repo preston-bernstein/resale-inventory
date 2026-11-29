@@ -1,59 +1,20 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import type { Mock } from 'vitest';
-import type { BookCondition } from '@/lib/constants';
-import type { Connector, ListingInput } from '@/lib/connectors/types';
+// Registers the gate mocks: must come before the gate import.
+import {
+  fakeConnector,
+  makeListingInput,
+  mockAssertCanAutomate,
+  mockRecordListingCreated,
+} from './gateMocks';
 import { ConnectorGatingError } from '@/lib/connectors/types';
-
-// lib/automationGate.ts and lib/connectors/itemPlatformsWrite.ts both hit
-// the real DB (better-sqlite3) -- mock both so this suite exercises only
-// lib/connectors/gate.ts's wrapping/mapping logic against a hand-written
-// fake raw connector, never a real platform connector (none exist yet) or
-// the real DB.
-vi.mock('@/lib/automationGate', () => ({
-  assertCanAutomate: vi.fn(),
-}));
-vi.mock('@/lib/connectors/itemPlatformsWrite', () => ({
-  recordListingCreated: vi.fn(),
-}));
-
-import { assertCanAutomate } from '@/lib/automationGate';
-import { recordListingCreated } from '@/lib/connectors/itemPlatformsWrite';
 import { buildConnector } from '@/lib/connectors/gate';
+import { captureThrown } from './captureThrown';
 
-// assertCanAutomate's real return type (lib/automationGate.ts) only knows
-// about 'not_found' | 'not_active' | 'consent_required' -- gate.ts's job is
-// to map those onto ConnectorGatingError's two kinds. Casting through
-// `unknown` (never `any` -- forbidden by this repo's eslint config) lets
-// this suite drive the mock with whichever reason string a given test
-// wants without fighting that real, narrower type.
-const mockAssertCanAutomate = assertCanAutomate as unknown as Mock;
-const mockRecordListingCreated = recordListingCreated as unknown as Mock;
+// This suite exercises only lib/connectors/gate.ts's wrapping and mapping
+// logic against a fake raw connector, never a real platform connector or DB.
+const makeFakeRaw = () => fakeConnector('ext-123');
 
-function makeFakeRaw(): Connector {
-  return {
-    createListing: vi.fn().mockResolvedValue({ externalListingId: 'ext-123' }),
-    updateListing: vi.fn().mockResolvedValue({ ok: true }),
-    markSold: vi.fn().mockResolvedValue({ ok: true }),
-    delist: vi.fn().mockResolvedValue({ ok: true }),
-    checkConnectionHealth: vi.fn().mockResolvedValue({ healthy: true }),
-  };
-}
-
-const listingInput: ListingInput = {
-  itemId: 'item-1',
-  tenantId: 'tenant-1',
-  connectionId: 'conn-1',
-  title: 'Test Book',
-  priceCents: 1000,
-  category: 'book',
-  details: {
-    isbn: '9780000000000',
-    author: 'Test Author',
-    publisher: null,
-    condition: 'Good' as BookCondition,
-  },
-  photos: [],
-};
+const listingInput = makeListingInput();
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -65,12 +26,7 @@ describe('buildConnector gating', () => {
     const fakeRaw = makeFakeRaw();
     const connector = buildConnector('ebay', fakeRaw);
 
-    let caught: unknown;
-    try {
-      await connector.updateListing('ext-1', 'tenant-1', 'conn-1', { title: 'New Title' });
-    } catch (err) {
-      caught = err;
-    }
+    const caught = await captureThrown(() => connector.updateListing('ext-1', 'tenant-1', 'conn-1', { title: 'New Title' }));
 
     expect(caught).toBeInstanceOf(ConnectorGatingError);
     expect((caught as ConnectorGatingError).kind).toBe('missing_consent');
@@ -82,12 +38,7 @@ describe('buildConnector gating', () => {
     const fakeRaw = makeFakeRaw();
     const connector = buildConnector('ebay', fakeRaw);
 
-    let caught: unknown;
-    try {
-      await connector.updateListing('ext-1', 'tenant-1', 'conn-1', { title: 'New Title' });
-    } catch (err) {
-      caught = err;
-    }
+    const caught = await captureThrown(() => connector.updateListing('ext-1', 'tenant-1', 'conn-1', { title: 'New Title' }));
 
     expect(caught).toBeInstanceOf(ConnectorGatingError);
     expect((caught as ConnectorGatingError).kind).toBe('connection_not_active');
@@ -135,12 +86,7 @@ describe('buildConnector gating', () => {
     });
     expect(firstResult).toEqual({ ok: true });
 
-    let caught: unknown;
-    try {
-      await connector.updateListing('ext-1', 'tenant-1', 'conn-1', { title: 'Another Title' });
-    } catch (err) {
-      caught = err;
-    }
+    const caught = await captureThrown(() => connector.updateListing('ext-1', 'tenant-1', 'conn-1', { title: 'Another Title' }));
 
     expect(caught).toBeInstanceOf(ConnectorGatingError);
     expect((caught as ConnectorGatingError).kind).toBe('connection_not_active');
