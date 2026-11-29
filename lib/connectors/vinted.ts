@@ -1,21 +1,19 @@
 import {
-  buildSessionHooks,
   fillClothingFields,
-  uploadSortedPhotos,
-  type SessionHooks,
   type PlaywrightPageLike,
 } from '@/lib/connectors/playwrightSession';
 import type { ClothingDetails } from '@/lib/types';
 import type {
   Connector,
   ListingInput,
-  CreateListingResult,
 } from '@/lib/connectors/types';
-import { buildListingDescription, formatPriceDollars } from '@/lib/connectors/listingContent';
 import {
   asPage,
   buildPlaywrightConnector,
   pacedGuards,
+  sellFormAction,
+  sessionHooksFor,
+  suspensionClassifier,
   type PlaywrightSite,
 } from '@/lib/connectors/playwrightConnector';
 
@@ -94,35 +92,7 @@ const VINTED_SUSPENSION_PATTERNS: RegExp[] = [
   /violat(?:ed|ion)s?\s+of\s+(?:our|vinted'?s)\s+(?:terms|polic)/i,
 ];
 
-/**
- * Returns a short, non-secret classification reason if `pageContent`
- * matches a known Vinted suspension/restriction banner, or null otherwise
- * -- including for ambiguous/transient content (a timeout page, a generic
- * error, empty content), which must NEVER be classified as a suspension.
- */
-export function classifyVintedSuspension(pageContent: string): string | null {
-  if (!pageContent) {
-    return null;
-  }
-  const match = VINTED_SUSPENSION_PATTERNS.find((pattern) => pattern.test(pageContent));
-  return match ? `vinted account restriction detected (matched pattern: ${match.source})` : null;
-}
-
-/**
- * Builds the SessionHooks passed to every withSession/validateSessionReadOnly
- * call this file makes -- delegates the actual validateSession/performLogin
- * composition (and the suspension check riding along with validateSession)
- * to playwrightSession.ts#buildSessionHooks, shared by every Playwright-
- * driven connector; only isAuthenticatedVintedSession/performVintedLogin/
- * classifyVintedSuspension are Vinted-specific.
- */
-function buildVintedSessionHooks(tenantId: string, connectionId: string): SessionHooks {
-  return buildSessionHooks(tenantId, connectionId, {
-    isAuthenticated: isAuthenticatedVintedSession,
-    performLogin: performVintedLogin,
-    classifySuspension: classifyVintedSuspension,
-  });
-}
+export const classifyVintedSuspension = suspensionClassifier('vinted', VINTED_SUSPENSION_PATTERNS);
 
 // ---------------------------------------------------------------------------
 // Listing content helpers
@@ -150,16 +120,6 @@ async function fillCategoryFields(page: PlaywrightPageLike, input: ListingInput)
 }
 
 /**
- * Uploads listing photos -- delegates the sort/path-extraction/
- * setInputFiles plumbing to playwrightSession.ts#uploadSortedPhotos,
- * shared by every photo-uploading connector; only the selector is
- * Vinted-specific.
- */
-async function uploadListingPhotos(page: PlaywrightPageLike, photos: ListingInput['photos']): Promise<void> {
-  await uploadSortedPhotos(page, photos, '[data-testid="upload-photo-input"]');
-}
-
-/**
  * Vinted item URLs are shaped https://www.vinted.com/items/<itemId>-<slug>
  * -- the id is the first path segment after /items/. Best-effort/
  * documented shape, not confirmed against a live account.
@@ -181,42 +141,23 @@ function itemEditPageUrl(externalListingId: string): string {
 // Connector methods
 // ---------------------------------------------------------------------------
 
-async function createListingAction(page: PlaywrightPageLike, input: ListingInput): Promise<CreateListingResult> {
-  // 1. Navigate to Vinted's upload/create-listing form -- the only page
-  //    this action ever visits besides the post-submit confirmation
-  //    redirect; it never enumerates the seller's wardrobe as a side
-  //    effect.
-  await page.goto(`${VINTED_BASE_URL}/items/new`);
-
-  // 2. Fill listing fields using VALUE-based locators only -- title/
-  //    description/price values are passed as fill() arguments, never
-  //    interpolated into a selector string.
-  await page.fill('[data-testid="upload-title-input"]', input.title);
-  await page.fill('[data-testid="upload-description-input"]', buildListingDescription(input));
-  await page.fill('[data-testid="upload-price-input"]', formatPriceDollars(input.priceCents));
-
-  // 3. Category-specific fields (size/brand/color for clothing; no-op for
-  //    books).
-  await fillCategoryFields(page, input);
-
-  // 4. Photos -- Vinted requires at least one image.
-  await uploadListingPhotos(page, input.photos);
-
-  // 5. Submit.
-  await page.click('[data-testid="upload-submit-button"]');
-  await page.waitForURL(/\/items\/\d+/).catch(() => undefined);
-
-  // 6. Extract the new item id from the resulting URL. Falls back to this
-  //    app's own itemId only if the URL couldn't be parsed -- a best-effort
-  //    safety net, not the expected path.
-  const externalListingId = extractListingIdFromUrl(page.url()) ?? input.itemId;
-
-  return { externalListingId };
-}
+const createListingAction = sellFormAction({
+  createUrl: `${VINTED_BASE_URL}/items/new`,
+  inputPrefix: 'upload',
+  fillDetails: fillCategoryFields,
+  photoInput: '[data-testid="upload-photo-input"]',
+  submitButton: '[data-testid="upload-submit-button"]',
+  createdUrl: /\/items\/\d+/,
+  extractListingId: extractListingIdFromUrl,
+});
 
 const SITE: PlaywrightSite = {
   platform: 'vinted',
-  buildHooks: buildVintedSessionHooks,
+  buildHooks: sessionHooksFor({
+    isAuthenticated: isAuthenticatedVintedSession,
+    performLogin: performVintedLogin,
+    classifySuspension: classifyVintedSuspension,
+  }),
   detailPageUrl: itemPageUrl,
   editPageUrl: itemEditPageUrl,
   selectors: {

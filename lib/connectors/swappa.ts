@@ -1,21 +1,20 @@
 import {
-  buildSessionHooks,
-  type SessionHooks,
   type PlaywrightPageLike,
 } from '@/lib/connectors/playwrightSession';
 import {
   asPage,
   buildPlaywrightConnector,
   pacedGuards,
+  LISTING_FORM_SELECTORS,
+  sellFormAction,
+  sessionHooksFor,
+  suspensionClassifier,
   type PlaywrightSite,
 } from '@/lib/connectors/playwrightConnector';
 import type { ElectronicsDetails } from '@/lib/types';
 import type {
   Connector,
-  ListingInput,
-  CreateListingResult,
 } from '@/lib/connectors/types';
-import { buildListingDescription, formatPriceDollars } from '@/lib/connectors/listingContent';
 
 // Swappa connector. It drives Swappa through the shared Playwright module;
 // see playwrightConnector.ts for the 5 Connector methods, the guards and the
@@ -100,36 +99,7 @@ const SWAPPA_SUSPENSION_PATTERNS: RegExp[] = [
   /violat(?:ed|ion)s?\s+of\s+(?:our|swappa'?s)\s+(?:terms|polic)/i,
 ];
 
-/**
- * Returns a short, non-secret classification reason if `pageContent`
- * matches a known Swappa suspension/ban/under-review banner, or null
- * otherwise -- including for ambiguous/transient content (a timeout page,
- * a generic error, empty content), which must NEVER be classified as a
- * suspension.
- */
-export function classifySwappaSuspension(pageContent: string): string | null {
-  if (!pageContent) {
-    return null;
-  }
-  const match = SWAPPA_SUSPENSION_PATTERNS.find((pattern) => pattern.test(pageContent));
-  return match ? `swappa account restriction detected (matched pattern: ${match.source})` : null;
-}
-
-/**
- * Builds the SessionHooks passed to every withSession/validateSessionReadOnly
- * call this file makes -- delegates the actual validateSession/performLogin
- * composition (and the suspension check riding along with validateSession)
- * to playwrightSession.ts#buildSessionHooks, shared by every Playwright-
- * driven connector; only isAuthenticatedSwappaSession/performSwappaLogin/
- * classifySwappaSuspension are Swappa-specific.
- */
-function buildSwappaSessionHooks(tenantId: string, connectionId: string): SessionHooks {
-  return buildSessionHooks(tenantId, connectionId, {
-    isAuthenticated: isAuthenticatedSwappaSession,
-    performLogin: performSwappaLogin,
-    classifySuspension: classifySwappaSuspension,
-  });
-}
+export const classifySwappaSuspension = suspensionClassifier('swappa', SWAPPA_SUSPENSION_PATTERNS);
 
 // ---------------------------------------------------------------------------
 // Listing content helpers
@@ -179,49 +149,27 @@ function listingEditPageUrl(externalListingId: string): string {
 // Connector methods
 // ---------------------------------------------------------------------------
 
-async function createListingAction(page: PlaywrightPageLike, input: ListingInput): Promise<CreateListingResult> {
-  // Navigate to Swappa's "Sell"/create-listing form -- the only page this
-  // action ever visits besides the post-submit confirmation redirect; it
-  // never enumerates the seller's full listing index as a side effect.
-  await page.goto(`${SWAPPA_BASE_URL}/sell`);
-
-  // Fill listing fields using VALUE-based locators only -- title/
-  // description/price values are passed as fill() arguments, never
-  // interpolated into a selector string.
-  await page.fill('[data-testid="listing-title-input"]', input.title);
-  await page.fill('[data-testid="listing-description-input"]', buildListingDescription(input));
-  await page.fill('[data-testid="listing-price-input"]', formatPriceDollars(input.priceCents));
-
-  // Device-spec fields (device type/brand/model). Always electronics --
-  // assertCategorySupported (createListing's first statement) already
-  // rejected any other category before this action ever runs.
-  await fillDeviceSpecFields(page, input.details as ElectronicsDetails);
-
-  // Submit.
-  await page.click('[data-testid="list-item-submit-button"]');
-  await page.waitForURL(/\/listings\//).catch(() => undefined);
-
-  // Extract the new listing id from the resulting URL. Falls back to this
-  // app's own itemId only if the URL couldn't be parsed -- a best-effort
-  // safety net, not the expected path.
-  const externalListingId = extractListingIdFromUrl(page.url()) ?? input.itemId;
-
-  return { externalListingId };
-}
+const createListingAction = sellFormAction({
+  createUrl: `${SWAPPA_BASE_URL}/sell`,
+  inputPrefix: 'listing',
+  // Always electronics: assertCategorySupported has already rejected any
+  // other category before this action runs.
+  fillDetails: (page, input) => fillDeviceSpecFields(page, input.details as ElectronicsDetails),
+  submitButton: '[data-testid="list-item-submit-button"]',
+  createdUrl: /\/listings\//,
+  extractListingId: extractListingIdFromUrl,
+});
 
 const SITE: PlaywrightSite = {
   platform: 'swappa',
-  buildHooks: buildSwappaSessionHooks,
+  buildHooks: sessionHooksFor({
+    isAuthenticated: isAuthenticatedSwappaSession,
+    performLogin: performSwappaLogin,
+    classifySuspension: classifySwappaSuspension,
+  }),
   detailPageUrl: listingPageUrl,
   editPageUrl: listingEditPageUrl,
-  selectors: {
-    notFound: '[data-testid="listing-not-found"]',
-    titleInput: '[data-testid="listing-title-input"]',
-    priceInput: '[data-testid="listing-price-input"]',
-    saveButton: '[data-testid="listing-save-button"]',
-    markSoldButton: '[data-testid="listing-mark-as-sold-button"]',
-    delistButton: '[data-testid="listing-delist-button"]',
-  },
+  selectors: LISTING_FORM_SELECTORS,
 };
 
 /**
