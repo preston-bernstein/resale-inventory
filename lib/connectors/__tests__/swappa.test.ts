@@ -14,100 +14,51 @@ import {
   mockValidateSessionReadOnly,
   mockWithSession,
   realWithSession,
+  swappaSubject,
+  stubStoredConnection,
 } from './swappa.fixtures';
+import * as swappa from '@/lib/connectors/swappa';
 import { DEFAULT_TENANT_ID } from '@/lib/constants';
-import {
-  ConnectorRateLimitedError,
-  ConnectorGatingError,
-  UnsupportedCategoryError,
-} from '@/lib/connectors/types';
+import { ConnectorGatingError, UnsupportedCategoryError } from '@/lib/connectors/types';
 import { DRY_RUN_CREDENTIAL_MARKER } from '@/lib/connectors/playwrightSession';
-import { getDecryptedCredential, getConnection, rotateCredential } from '@/lib/connections';
+import { rotateCredential } from '@/lib/connections';
 import { buildConnector } from '@/lib/connectors/gate';
 import {
   createListing,
-  updateListing,
-  markSold,
-  delist,
-  checkConnectionHealth,
   classifySwappaSuspension,
   swappaConnector,
 } from '@/lib/connectors/swappa';
+import {
+  itGatesEveryMutationOnPacing,
+  itDelegatesEachMutationOnce,
+  itSurfacesDryRunPlaceholder,
+  itMapsNotFound,
+  itChecksHealthReadOnly,
+} from './playwrightSessionCases';
+
+const subject = swappaSubject(swappa);
+
+async function expectCreateBlocked(reason: string, kind: string) {
+  mockAssertCanAutomate.mockReturnValue({ ok: false, reason });
+  const gated = buildConnector('swappa', swappaConnector);
+
+  const err = await gated
+    .createListing(buildElectronicsListingInput(CONNECTION_ID, ITEM_ID))
+    .catch((e: unknown) => e);
+
+  expect(err).toBeInstanceOf(ConnectorGatingError);
+  expect((err as ConnectorGatingError).kind).toBe(kind);
+  expect(mockEnforcePacing).not.toHaveBeenCalled();
+  expect(mockWithSession).not.toHaveBeenCalled();
+}
 
 describe('swappa connector', () => {
   beforeAll(beforeAllSwappa);
   beforeEach(beforeEachSwappa);
 
   describe('pacing gate -- checked before any Playwright action', () => {
-    it('createListing propagates ConnectorRateLimitedError and never calls withSession when paced out', async () => {
-      mockEnforcePacing.mockImplementation(() => {
-        throw new ConnectorRateLimitedError('swappa', CONNECTION_ID);
-      });
+    itGatesEveryMutationOnPacing(subject);
 
-      await expect(
-        createListing(buildElectronicsListingInput(CONNECTION_ID, ITEM_ID)),
-      ).rejects.toBeInstanceOf(ConnectorRateLimitedError);
-      expect(mockWithSession).not.toHaveBeenCalled();
-    });
-
-    it('updateListing propagates ConnectorRateLimitedError and never calls withSession when paced out', async () => {
-      mockEnforcePacing.mockImplementation(() => {
-        throw new ConnectorRateLimitedError('swappa', CONNECTION_ID);
-      });
-
-      await expect(
-        updateListing(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID, { title: 'New title' }),
-      ).rejects.toBeInstanceOf(ConnectorRateLimitedError);
-      expect(mockWithSession).not.toHaveBeenCalled();
-    });
-
-    it('markSold propagates ConnectorRateLimitedError and never calls withSession when paced out', async () => {
-      mockEnforcePacing.mockImplementation(() => {
-        throw new ConnectorRateLimitedError('swappa', CONNECTION_ID);
-      });
-
-      await expect(markSold(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID)).rejects.toBeInstanceOf(
-        ConnectorRateLimitedError,
-      );
-      expect(mockWithSession).not.toHaveBeenCalled();
-    });
-  });
-});
-
-describe('swappa connector', () => {
-  beforeAll(beforeAllSwappa);
-  beforeEach(beforeEachSwappa);
-
-  describe('pacing gate -- checked before any Playwright action', () => {
-    it('delist propagates ConnectorRateLimitedError and never calls withSession when paced out', async () => {
-      mockEnforcePacing.mockImplementation(() => {
-        throw new ConnectorRateLimitedError('swappa', CONNECTION_ID);
-      });
-
-      await expect(delist(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID)).rejects.toBeInstanceOf(
-        ConnectorRateLimitedError,
-      );
-      expect(mockWithSession).not.toHaveBeenCalled();
-    });
-
-    it('calls enforcePacing with the platform and connectionId before withSession, for every mutating method', async () => {
-      mockWithSession.mockResolvedValue({ ok: true, externalListingId: EXTERNAL_LISTING_ID });
-
-      await createListing(buildElectronicsListingInput(CONNECTION_ID, ITEM_ID));
-      expect(mockEnforcePacing).toHaveBeenCalledWith('swappa', CONNECTION_ID);
-
-      mockEnforcePacing.mockClear();
-      await updateListing(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID, {});
-      expect(mockEnforcePacing).toHaveBeenCalledWith('swappa', CONNECTION_ID);
-
-      mockEnforcePacing.mockClear();
-      await markSold(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-      expect(mockEnforcePacing).toHaveBeenCalledWith('swappa', CONNECTION_ID);
-
-      mockEnforcePacing.mockClear();
-      await delist(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-      expect(mockEnforcePacing).toHaveBeenCalledWith('swappa', CONNECTION_ID);
-    });
   });
 });
 
@@ -141,23 +92,6 @@ describe('swappa connector', () => {
       expect(mockEnforcePacing).toHaveBeenCalledWith('swappa', CONNECTION_ID);
     });
   });
-
-  describe('gating (lib/connectors/gate.ts#buildConnector wrap) -- no network call when consent is invalid or status is not "active"', () => {
-    it('createListing throws ConnectorGatingError(missing_consent) and never calls enforcePacing/withSession when consent is missing', async () => {
-      mockAssertCanAutomate.mockReturnValue({ ok: false, reason: 'consent_required' });
-      const gated = buildConnector('swappa', swappaConnector);
-
-      const err = await gated
-        .createListing(buildElectronicsListingInput(CONNECTION_ID, ITEM_ID))
-        .catch((e: unknown) => e);
-
-      expect(err).toBeInstanceOf(ConnectorGatingError);
-      expect((err as ConnectorGatingError).kind).toBe('missing_consent');
-      expect(mockEnforcePacing).not.toHaveBeenCalled();
-      expect(mockWithSession).not.toHaveBeenCalled();
-      expect(mockRecordListingCreated).not.toHaveBeenCalled();
-    });
-  });
 });
 
 describe('swappa connector', () => {
@@ -165,18 +99,13 @@ describe('swappa connector', () => {
   beforeEach(beforeEachSwappa);
 
   describe('gating (lib/connectors/gate.ts#buildConnector wrap) -- no network call when consent is invalid or status is not "active"', () => {
+    it('createListing throws ConnectorGatingError(missing_consent) and never calls enforcePacing/withSession when consent is missing', async () => {
+      await expectCreateBlocked('consent_required', 'missing_consent');
+      expect(mockRecordListingCreated).not.toHaveBeenCalled();
+    });
+
     it('createListing throws ConnectorGatingError(connection_not_active) and never calls enforcePacing/withSession when the connection status is not active', async () => {
-      mockAssertCanAutomate.mockReturnValue({ ok: false, reason: 'not_active' });
-      const gated = buildConnector('swappa', swappaConnector);
-
-      const err = await gated
-        .createListing(buildElectronicsListingInput(CONNECTION_ID, ITEM_ID))
-        .catch((e: unknown) => e);
-
-      expect(err).toBeInstanceOf(ConnectorGatingError);
-      expect((err as ConnectorGatingError).kind).toBe('connection_not_active');
-      expect(mockEnforcePacing).not.toHaveBeenCalled();
-      expect(mockWithSession).not.toHaveBeenCalled();
+      await expectCreateBlocked('not_active', 'connection_not_active');
     });
 
     it('createListing throws ConnectorGatingError(connection_not_active) and never calls enforcePacing/withSession when the connection is not found', async () => {
@@ -244,18 +173,6 @@ describe('swappa connector', () => {
       expect(mockValidateSessionReadOnly).toHaveBeenCalledTimes(1);
     });
   });
-
-  describe('dry-run behavior -- a placeholder/no-real-credential connection never launches a real browser', () => {
-    it('createListing surfaces withSession\'s dry-run placeholder result as-is, without inspecting or bypassing it (delegation proof, mocked withSession)', async () => {
-      const dryRunResult = { dryRun: true, platform: 'swappa', connectionId: CONNECTION_ID };
-      mockWithSession.mockResolvedValueOnce(dryRunResult);
-
-      const result = await createListing(buildElectronicsListingInput(CONNECTION_ID, ITEM_ID));
-
-      expect(result).toBe(dryRunResult);
-      expect(mockWithSession).toHaveBeenCalledTimes(1);
-    });
-  });
 });
 
 describe('swappa connector', () => {
@@ -263,34 +180,13 @@ describe('swappa connector', () => {
   beforeEach(beforeEachSwappa);
 
   describe('dry-run behavior -- a placeholder/no-real-credential connection never launches a real browser', () => {
-    it('createListing/updateListing/markSold/delist each call the mocked withSession exactly once, never driving Playwright directly', async () => {
-      mockWithSession.mockResolvedValueOnce({ externalListingId: EXTERNAL_LISTING_ID });
-      await createListing(buildElectronicsListingInput(CONNECTION_ID, ITEM_ID));
-      expect(mockWithSession).toHaveBeenCalledTimes(1);
+    itSurfacesDryRunPlaceholder(
+      subject,
+      "createListing surfaces withSession's dry-run placeholder result as-is, without inspecting or bypassing it (delegation proof, mocked withSession)",
+    );
 
-      mockWithSession.mockClear();
-      mockWithSession.mockResolvedValueOnce({ ok: true });
-      await updateListing(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID, { title: 'New title' });
-      expect(mockWithSession).toHaveBeenCalledTimes(1);
+    itDelegatesEachMutationOnce(subject);
 
-      mockWithSession.mockClear();
-      mockWithSession.mockResolvedValueOnce({ ok: true });
-      await markSold(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-      expect(mockWithSession).toHaveBeenCalledTimes(1);
-
-      mockWithSession.mockClear();
-      mockWithSession.mockResolvedValueOnce({ ok: true });
-      await delist(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-      expect(mockWithSession).toHaveBeenCalledTimes(1);
-    });
-  });
-});
-
-describe('swappa connector', () => {
-  beforeAll(beforeAllSwappa);
-  beforeEach(beforeEachSwappa);
-
-  describe('dry-run behavior -- a placeholder/no-real-credential connection never launches a real browser', () => {
     // The two tests below drive the REAL playwrightSession.ts#withSession
     // (via vi.importActual, bypassing this file's mocked withSession) for a
     // connection whose stored credential is the reserved dry-run marker --
@@ -301,15 +197,7 @@ describe('swappa connector', () => {
     // other describe block in this file mocks withSession wholesale and can
     // only prove delegation to it (see the two tests directly above).
     it('withSession(real) resolves a dry-run placeholder and logs the intended action for a placeholder/no-real credential, without ever launching a browser or calling the action', async () => {
-      vi.mocked(getConnection).mockReturnValue({
-        id: CONNECTION_ID,
-        platform: 'swappa',
-        status: 'active',
-        lastVerifiedAt: null,
-        createdAt: '',
-        updatedAt: '',
-      });
-      vi.mocked(getDecryptedCredential).mockReturnValue({ credential: DRY_RUN_CREDENTIAL_MARKER });
+      stubStoredConnection({ credential: DRY_RUN_CREDENTIAL_MARKER });
 
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       const action = vi.fn().mockResolvedValue('should-not-run');
@@ -335,15 +223,7 @@ describe('swappa connector', () => {
 
   describe('dry-run behavior -- a placeholder/no-real-credential connection never launches a real browser', () => {
     it('withSession(real) treats an absent credential the same as the placeholder marker -- still dry-run, still no browser', async () => {
-      vi.mocked(getConnection).mockReturnValue({
-        id: CONNECTION_ID,
-        platform: 'swappa',
-        status: 'active',
-        lastVerifiedAt: null,
-        createdAt: '',
-        updatedAt: '',
-      });
-      vi.mocked(getDecryptedCredential).mockReturnValue(null);
+      stubStoredConnection(null);
 
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       const action = vi.fn();
@@ -358,54 +238,12 @@ describe('swappa connector', () => {
   });
 
   describe('checkConnectionHealth', () => {
-    it('calls validateSessionReadOnly and never withSession or enforcePacing', async () => {
-      mockValidateSessionReadOnly.mockResolvedValue({ healthy: true });
-
-      const result = await checkConnectionHealth(DEFAULT_TENANT_ID, CONNECTION_ID);
-
-      expect(result).toEqual({ healthy: true });
-      expect(mockValidateSessionReadOnly).toHaveBeenCalledTimes(1);
-      expect(mockValidateSessionReadOnly).toHaveBeenCalledWith(
-        DEFAULT_TENANT_ID,
-        CONNECTION_ID,
-        expect.any(Object),
-      );
-      expect(mockWithSession).not.toHaveBeenCalled();
-      expect(mockEnforcePacing).not.toHaveBeenCalled();
-    });
+    itChecksHealthReadOnly(subject, 'calls validateSessionReadOnly and never withSession or enforcePacing');
   });
-});
-
-describe('swappa connector', () => {
-  beforeAll(beforeAllSwappa);
-  beforeEach(beforeEachSwappa);
 
   describe('not_found mapping', () => {
-    it('updateListing returns { ok: false, reason: "not_found" } when withSession resolves that way', async () => {
-      mockWithSession.mockResolvedValue({ ok: false, reason: 'not_found' });
+    itMapsNotFound(subject);
 
-      const result = await updateListing(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID, {
-        title: 'New title',
-      });
-
-      expect(result).toEqual({ ok: false, reason: 'not_found' });
-    });
-
-    it('markSold returns { ok: false, reason: "not_found" } when withSession resolves that way', async () => {
-      mockWithSession.mockResolvedValue({ ok: false, reason: 'not_found' });
-
-      const result = await markSold(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-
-      expect(result).toEqual({ ok: false, reason: 'not_found' });
-    });
-
-    it('delist returns { ok: false, reason: "not_found" } when withSession resolves that way', async () => {
-      mockWithSession.mockResolvedValue({ ok: false, reason: 'not_found' });
-
-      const result = await delist(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-
-      expect(result).toEqual({ ok: false, reason: 'not_found' });
-    });
   });
 
   describe('suspension classification', () => {

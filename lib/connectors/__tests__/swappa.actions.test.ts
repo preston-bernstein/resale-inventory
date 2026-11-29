@@ -14,63 +14,50 @@ import {
   mockWithSession,
   realWithSession,
   wireRealSession,
+  swappaSubject,
+  stubStoredConnection,
 } from './swappa.fixtures';
+import * as swappa from '@/lib/connectors/swappa';
 import { DEFAULT_TENANT_ID } from '@/lib/constants';
 import { DRY_RUN_CREDENTIAL_MARKER } from '@/lib/connectors/playwrightSession';
-import { getDecryptedCredential, getConnection } from '@/lib/connections';
+import { createListing, checkConnectionHealth, swappaConnector } from '@/lib/connectors/swappa';
+import { itExposesAllConnectorMethods } from './playwrightSessionCases';
 import {
-  createListing,
-  updateListing,
-  markSold,
-  delist,
-  checkConnectionHealth,
-  swappaConnector,
-} from '@/lib/connectors/swappa';
+  itRecordsOneSuspensionSignal,
+  itIgnoresTransientFailures,
+  itScrubsWithEmptySecrets,
+  itChecksAuthSelector,
+} from './playwrightHookCases';
+
+import type { ActionPages } from './playwrightPageActionCases';
+import { expectStaticSelectors, itAnchorsListingId } from './playwrightCreateCases';
+import { expectSubmittedListing } from './playwrightCreateCases';
+import { describeListingPageActions } from './playwrightPageActionCases';
+
+const subject = swappaSubject(swappa);
+const pages: ActionPages = {
+  noun: 'listing',
+  missingId: 'SW-404',
+  editUrl: (id) => `https://swappa.com/listings/${id}/edit`,
+  detailUrl: (id) => `https://swappa.com/listings/${id}`,
+  notFoundSelector: '[data-testid="listing-not-found"]',
+  form: 'listing',
+  detail: 'listing',
+};
 
 describe('swappa connector', () => {
   beforeAll(beforeAllSwappa);
   beforeEach(beforeEachSwappa);
 
   describe('suspension classification', () => {
-    it('records exactly one suspension signal, with a scrubbed reason, when the session hooks see a suspension-shaped page', async () => {
-      mockValidateSessionReadOnly.mockResolvedValue({ healthy: false });
-
-      await checkConnectionHealth(DEFAULT_TENANT_ID, CONNECTION_ID);
-
-      const hooks = mockValidateSessionReadOnly.mock.calls[0][2];
-      const page = makeFakePage({
-        content: async () => 'Your account has been banned for policy violations.',
-      });
-
-      await hooks.validateSession(page);
-
-      expect(mockRecordSuspensionSignal).toHaveBeenCalledTimes(1);
-      const [tenantId, connId, reason, toStatus] = mockRecordSuspensionSignal.mock.calls[0];
-      expect(tenantId).toBe(DEFAULT_TENANT_ID);
-      expect(connId).toBe(CONNECTION_ID);
-      expect(typeof reason).toBe('string');
-      expect(toStatus).toBe('suspended');
+    itRecordsOneSuspensionSignal(subject, {
+      banner: 'Your account has been banned for policy violations.',
     });
 
-    it('does not record a suspension signal for a transient/ambiguous failure (e.g. navigation timeout)', async () => {
-      mockValidateSessionReadOnly.mockResolvedValue({ healthy: false });
-
-      await checkConnectionHealth(DEFAULT_TENANT_ID, CONNECTION_ID);
-
-      const hooks = mockValidateSessionReadOnly.mock.calls[0][2];
-
-      const timeoutPage = makeFakePage({
-        content: async () => {
-          throw new Error('Timeout 30000ms exceeded.');
-        },
-      });
-      await hooks.validateSession(timeoutPage);
-
-      const genericPage = makeFakePage({ content: async () => '<html>Something went wrong</html>' });
-      await hooks.validateSession(genericPage);
-
-      expect(mockRecordSuspensionSignal).not.toHaveBeenCalled();
-    });
+    itIgnoresTransientFailures(
+      subject,
+      'does not record a suspension signal for a transient/ambiguous failure (e.g. navigation timeout)',
+    );
   });
 });
 
@@ -96,18 +83,9 @@ describe('swappa connector', () => {
       expect(page.fill).toHaveBeenCalledWith('[data-testid="listing-device-type-input"]', 'laptop');
       expect(page.fill).toHaveBeenCalledWith('[data-testid="listing-brand-input"]', 'Apple');
       expect(page.fill).toHaveBeenCalledWith('[data-testid="listing-model-input"]', 'MacBook Pro');
-      expect(page.click).toHaveBeenCalledWith('[data-testid="list-item-submit-button"]');
-      expect(page.waitForURL).toHaveBeenCalledWith(/\/listings\//);
-      expect(result).toEqual({ externalListingId: '998877' });
+      expectSubmittedListing(page, result);
 
-      // Selector safety: every fill() selector arg is a static data-testid
-      // string -- never the tenant's title/description text interpolated
-      // into the selector itself.
-      for (const call of page.fill.mock.calls) {
-        const [selector] = call;
-        expect(selector).toMatch(/^\[data-testid="/);
-        expect(selector).not.toContain(input.title);
-      }
+      expectStaticSelectors(page, input.title);
     });
 
     it('falls back to input.itemId when the post-submit URL cannot be parsed for a listing id', async () => {
@@ -118,123 +96,15 @@ describe('swappa connector', () => {
 
       expect(result).toEqual({ externalListingId: 'item-fallback-1' });
     });
+
+    itAnchorsListingId(subject, {
+      listingUrl: 'https://swappa.com/listings/445566',
+      inputFor: (itemId) => buildElectronicsListingInput(CONNECTION_ID, itemId),
+    });
+
   });
-});
 
-describe('swappa connector', () => {
-  beforeAll(beforeAllSwappa);
-  beforeEach(beforeEachSwappa);
-
-  describe('createListingAction (real callback invoked via a wired withSession) -- valid electronics listing', () => {
-    it('extracts the id when the URL has no trailing slug or slash', async () => {
-      const page = makeFakePage({ url: () => 'https://swappa.com/listings/445566' });
-      wireRealSession(page);
-
-      const result = await createListing(buildElectronicsListingInput(CONNECTION_ID, ITEM_ID));
-
-      expect(result).toEqual({ externalListingId: '445566' });
-    });
-
-    it('falls back to input.itemId when trailing non-slug path segments follow the id', async () => {
-      const page = makeFakePage({ url: () => 'https://swappa.com/listings/445566/reviews' });
-      wireRealSession(page);
-
-      const result = await createListing(
-        buildElectronicsListingInput(CONNECTION_ID, 'item-anchor-fallback'),
-      );
-
-      expect(result).toEqual({ externalListingId: 'item-anchor-fallback' });
-    });
-  });
-});
-
-describe('swappa connector', () => {
-  beforeAll(beforeAllSwappa);
-  beforeEach(beforeEachSwappa);
-
-  describe('updateListingAction (real callback invoked via a wired withSession)', () => {
-    it('navigates to the listing edit page and returns not_found without filling/clicking anything when missing', async () => {
-      const page = makeFakePage({
-        isVisible: vi.fn(async (selector: string) => selector === '[data-testid="listing-not-found"]'),
-      });
-      wireRealSession(page);
-
-      const result = await updateListing('SW-404', DEFAULT_TENANT_ID, CONNECTION_ID, { title: 'New title' });
-
-      expect(page.goto).toHaveBeenCalledWith('https://swappa.com/listings/SW-404/edit');
-      expect(result).toEqual({ ok: false, reason: 'not_found' });
-      expect(page.fill).not.toHaveBeenCalled();
-      expect(page.click).not.toHaveBeenCalled();
-    });
-
-    it('fills only the patched fields by VALUE and saves when the listing exists, filling nothing for an empty patch', async () => {
-      const page = makeFakePage();
-      wireRealSession(page);
-
-      const emptyPatchResult = await updateListing(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID, {});
-      expect(page.fill).not.toHaveBeenCalled();
-      expect(page.click).toHaveBeenCalledWith('[data-testid="listing-save-button"]');
-      expect(emptyPatchResult).toEqual({ ok: true });
-
-      page.fill.mockClear();
-      await updateListing(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID, { title: 'Updated Title' });
-      expect(page.fill).toHaveBeenCalledWith('[data-testid="listing-title-input"]', 'Updated Title');
-      expect(page.fill).not.toHaveBeenCalledWith('[data-testid="listing-price-input"]', expect.anything());
-
-      page.fill.mockClear();
-      await updateListing(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID, { priceCents: 999 });
-      expect(page.fill).toHaveBeenCalledWith('[data-testid="listing-price-input"]', '9.99');
-    });
-  });
-});
-
-describe('swappa connector', () => {
-  beforeAll(beforeAllSwappa);
-  beforeEach(beforeEachSwappa);
-
-  describe('markSoldAction / delistAction (real callback invoked via a wired withSession)', () => {
-    it('markSold navigates to the listing detail page, skips clicking when not found, clicks mark-as-sold when found', async () => {
-      const notFoundPage = makeFakePage({
-        isVisible: vi.fn(async (selector: string) => selector === '[data-testid="listing-not-found"]'),
-      });
-      wireRealSession(notFoundPage);
-      const notFoundResult = await markSold(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-      expect(notFoundPage.goto).toHaveBeenCalledWith(`https://swappa.com/listings/${EXTERNAL_LISTING_ID}`);
-      expect(notFoundResult).toEqual({ ok: false, reason: 'not_found' });
-      expect(notFoundPage.click).not.toHaveBeenCalled();
-
-      const foundPage = makeFakePage();
-      wireRealSession(foundPage);
-      const foundResult = await markSold(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-      expect(foundPage.click).toHaveBeenCalledWith('[data-testid="listing-mark-as-sold-button"]');
-      expect(foundResult).toEqual({ ok: true });
-    });
-
-    it('delist navigates to the listing detail page, skips clicking when not found, clicks delist when found', async () => {
-      const notFoundPage = makeFakePage({
-        isVisible: vi.fn(async (selector: string) => selector === '[data-testid="listing-not-found"]'),
-      });
-      wireRealSession(notFoundPage);
-      const notFoundResult = await delist(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-      expect(notFoundResult).toEqual({ ok: false, reason: 'not_found' });
-      expect(notFoundPage.click).not.toHaveBeenCalled();
-
-      const foundPage = makeFakePage();
-      wireRealSession(foundPage);
-      const foundResult = await delist(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-      expect(foundPage.click).toHaveBeenCalledWith('[data-testid="listing-delist-button"]');
-      expect(foundResult).toEqual({ ok: true });
-    });
-
-    it('catches an isVisible rejection in isItemNotFound and treats the listing as found rather than throwing', async () => {
-      const page = makeFakePage({ isVisible: vi.fn().mockRejectedValue(new Error('closed page')) });
-      wireRealSession(page);
-
-      const result = await delist(EXTERNAL_LISTING_ID, DEFAULT_TENANT_ID, CONNECTION_ID);
-
-      expect(result).toEqual({ ok: true });
-    });
-  });
+  describeListingPageActions(subject, pages);
 });
 
 describe('swappa connector', () => {
@@ -242,34 +112,13 @@ describe('swappa connector', () => {
   beforeEach(beforeEachSwappa);
 
   describe('isAuthenticatedSwappaSession checks the EXACT selector string', () => {
-    it('validateSession reports authenticated only when isVisible is asked for the real account-nav selector', async () => {
-      mockValidateSessionReadOnly.mockResolvedValue({ healthy: false });
-      await checkConnectionHealth(DEFAULT_TENANT_ID, CONNECTION_ID);
-      const hooks = mockValidateSessionReadOnly.mock.calls[0][2];
+    itChecksAuthSelector(
+      subject,
+      '[data-testid="account-nav-link"]',
+      'validateSession reports authenticated only when isVisible is asked for the real account-nav selector',
+    );
 
-      const page = makeFakePage({
-        isVisible: vi.fn(async (selector: string) => selector === '[data-testid="account-nav-link"]'),
-      });
-
-      const authenticated = await hooks.validateSession(page);
-      expect(authenticated).toBe(true);
-    });
-
-    it('catches an isVisible rejection and treats the session as unauthenticated rather than throwing', async () => {
-      mockValidateSessionReadOnly.mockResolvedValue({ healthy: false });
-      await checkConnectionHealth(DEFAULT_TENANT_ID, CONNECTION_ID);
-      const hooks = mockValidateSessionReadOnly.mock.calls[0][2];
-
-      const page = makeFakePage({ isVisible: vi.fn().mockRejectedValue(new Error('closed page')) });
-
-      await expect(hooks.validateSession(page)).resolves.toBe(false);
-    });
   });
-});
-
-describe('swappa connector', () => {
-  beforeAll(beforeAllSwappa);
-  beforeEach(beforeEachSwappa);
 
   describe('credential scrubbing', () => {
     it('performLogin fills the credential by VALUE only -- it never appears in any selector string passed to fill/click/goto', async () => {
@@ -325,34 +174,14 @@ describe('swappa connector', () => {
       expect(reasonArg).not.toContain(FAKE_CREDENTIAL);
     });
 
-    it('calls scrubSecrets(reason, []) for the suspension reason -- never a non-empty secrets array, and never the raw credential', async () => {
-      mockValidateSessionReadOnly.mockResolvedValue({ healthy: false });
-      await checkConnectionHealth(DEFAULT_TENANT_ID, CONNECTION_ID);
-      const hooks = mockValidateSessionReadOnly.mock.calls[0][2];
-
-      const page = makeFakePage({ content: async () => 'Your account has been banned.' });
-      await hooks.validateSession(page);
-
-      expect(mockScrubSecrets).toHaveBeenCalledWith(expect.any(String), []);
+    itScrubsWithEmptySecrets(subject, {
+      banner: 'Your account has been banned.',
+      scrubSecrets: mockScrubSecrets,
+      name: 'calls scrubSecrets(reason, []) for the suspension reason -- never a non-empty secrets array, and never the raw credential',
     });
-  });
-});
 
-describe('swappa connector', () => {
-  beforeAll(beforeAllSwappa);
-  beforeEach(beforeEachSwappa);
-
-  describe('credential scrubbing', () => {
     it('the dry-run log line never contains any credential value', async () => {
-      vi.mocked(getConnection).mockReturnValue({
-        id: CONNECTION_ID,
-        platform: 'swappa',
-        status: 'active',
-        lastVerifiedAt: null,
-        createdAt: '',
-        updatedAt: '',
-      });
-      vi.mocked(getDecryptedCredential).mockReturnValue({ credential: DRY_RUN_CREDENTIAL_MARKER });
+      stubStoredConnection({ credential: DRY_RUN_CREDENTIAL_MARKER });
 
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
       await realWithSession(DEFAULT_TENANT_ID, CONNECTION_ID, vi.fn());
@@ -366,12 +195,6 @@ describe('swappa connector', () => {
   });
 
   describe('swappaConnector export shape', () => {
-    it('exposes all 5 Connector methods, wired to the real implementations (not an empty stub)', () => {
-      expect(swappaConnector.createListing).toBe(createListing);
-      expect(swappaConnector.updateListing).toBe(updateListing);
-      expect(swappaConnector.markSold).toBe(markSold);
-      expect(swappaConnector.delist).toBe(delist);
-      expect(swappaConnector.checkConnectionHealth).toBe(checkConnectionHealth);
-    });
+    itExposesAllConnectorMethods(swappaConnector, swappa, 'exposes all 5 Connector methods, wired to the real implementations (not an empty stub)');
   });
 });
